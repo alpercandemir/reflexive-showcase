@@ -33,7 +33,6 @@ func main() {
 		statePath = filepath.Join(root, "tmp", "provider_state.json")
 	}
 
-	// Fail closed if provider state file does not exist; never reconcile against an empty unseeded simulator.
 	sim, err := provider.NewSimulatorWithStateFile(domain.RealClock{}, statePath, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: cannot reconcile without existing provider ledger (%s): %v\n", statePath, err)
@@ -67,11 +66,19 @@ func main() {
 		},
 	)
 
-	res, err := paymentSvc.ReconcileAmbiguousPayments(ctx)
+	payRes, err := paymentSvc.ReconcileAmbiguousPayments(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "reconcile failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "reconcile payments failed: %v\n", err)
 		os.Exit(1)
 	}
-	out, _ := json.MarshalIndent(res, "", "  ")
+	refRes, err := paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "reconcile refunds failed: %v\n", err)
+		os.Exit(1)
+	}
+	out, _ := json.MarshalIndent(map[string]any{
+		"payments": payRes,
+		"refunds":  refRes,
+	}, "", "  ")
 	fmt.Println(string(out))
 }

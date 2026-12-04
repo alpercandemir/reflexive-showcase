@@ -20,6 +20,7 @@ var (
 	ErrAmbiguousOutcome  = errors.New("ambiguous external outcome")
 	ErrProviderDown      = errors.New("provider temporarily unavailable")
 	ErrProviderDeclined  = errors.New("provider declined request")
+	ErrFeatureDisabled   = errors.New("feature disabled")
 )
 
 type TenantID string
@@ -62,8 +63,8 @@ func NewPaymentID(v string) (PaymentID, error) {
 
 func NewRefundID(v string) (RefundID, error) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", fmt.Errorf("%w: refund_id is required", ErrValidation)
+	if v == "" || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: refund_id is required and cannot contain ':'", ErrValidation)
 	}
 	return RefundID(v), nil
 }

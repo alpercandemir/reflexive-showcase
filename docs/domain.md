@@ -22,6 +22,7 @@ stateDiagram-v2
     [*] --> CREATED
     CREATED --> PAID: payment captured
     PAID --> DISPATCHED: warehouse dispatch commits
+    PAID --> CANCELLED: customer cancels before dispatch (writes 1 refund_instruction)
 ```
 
 Invalid transitions (such as `CREATED -> DISPATCHED`) return `domain.ErrInvalidTransition` (`409 Conflict`).

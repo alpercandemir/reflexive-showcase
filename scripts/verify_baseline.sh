@@ -41,8 +41,10 @@ for p in "${BASELINE_PATHS[@]}"; do
   fi
 done
 
-# Re-apply base DB role grants inside the local disposable container if running.
+# Reset schemas cleanly and re-apply base DB role grants inside the local disposable container
+# so local baseline verification mirrors a fresh GitHub Actions PostgreSQL service container.
 if [ -f "${WORKTREE_DIR}/db/init/00_roles.sql" ] && docker ps --format '{{.Names}}' | grep -qx 'reflexive-showcase-postgres'; then
+  docker exec -i reflexive-showcase-postgres psql -v ON_ERROR_STOP=1 -U postgres -d reflexive_showcase -c "DROP SCHEMA IF EXISTS orders, payments CASCADE;" >/dev/null
   docker exec -i reflexive-showcase-postgres psql -v ON_ERROR_STOP=1 -U postgres -d reflexive_showcase < "${WORKTREE_DIR}/db/init/00_roles.sql" >/dev/null
 fi
 

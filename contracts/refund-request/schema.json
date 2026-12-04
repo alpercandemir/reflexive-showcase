@@ -1,0 +1,22 @@
+{
+  "contract": "refund-request-outbox",
+  "version": "1.0.0",
+  "producer": "internal/orders (orders_role -> orders.refund_instructions)",
+  "consumer": "internal/payments (payments_role -> payments.refunds)",
+  "required_fields": [
+    "cancellation_id",
+    "refund_id",
+    "tenant_id",
+    "order_id",
+    "customer_id",
+    "amount_minor",
+    "currency",
+    "reason",
+    "created_at"
+  ],
+  "invariants": [
+    "At most one cancellation refund instruction per order_id (UNIQUE constraint)",
+    "refund_id is generated and persisted atomically with cancellation before any outbound provider call",
+    "amount_minor is a strictly positive int64 in minor units"
+  ]
+}

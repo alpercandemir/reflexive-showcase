@@ -14,6 +14,18 @@ func TestOrderStatusTransitions(t *testing.T) {
 	if err := ValidateTransition(StatusPaid, StatusDispatched); err != nil {
 		t.Fatalf("expected PAID -> DISPATCHED valid, got %v", err)
 	}
+	if err := ValidateTransition(StatusPaid, StatusCancelled); err != nil {
+		t.Fatalf("expected PAID -> CANCELLED valid, got %v", err)
+	}
+	if err := ValidateTransition(StatusCreated, StatusCancelled); !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected CREATED -> CANCELLED rejected, got %v", err)
+	}
+	if err := ValidateTransition(StatusCancelled, StatusDispatched); !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected CANCELLED -> DISPATCHED rejected, got %v", err)
+	}
+	if err := ValidateTransition(StatusDispatched, StatusCancelled); !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("expected DISPATCHED -> CANCELLED rejected, got %v", err)
+	}
 	if err := ValidateTransition(StatusCreated, StatusDispatched); !errors.Is(err, domain.ErrInvalidTransition) {
 		t.Fatalf("expected CREATED -> DISPATCHED rejected, got %v", err)
 	}

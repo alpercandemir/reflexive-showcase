@@ -1,0 +1,11 @@
+{
+  "cancellation_id": "canc_019a2f0011223344",
+  "refund_id": "ref_019a2f0011223344",
+  "tenant_id": "tenant_acme",
+  "order_id": "ord_019a2eff99887766",
+  "customer_id": "cust_alice",
+  "amount_minor": 4999,
+  "currency": "USD",
+  "reason": "customer_requested_before_dispatch",
+  "created_at": "2026-12-04T14:08:00Z"
+}

@@ -4,8 +4,8 @@ Owns payment authorization, capture, idempotency tracking, provider webhook inge
 
 ## Boundaries
 
-- Connects to PostgreSQL strictly via `payments_role` (`payments.*` schema only).
+- Connects to PostgreSQL strictly via `payments_role` (`payments.*` plus narrow handoff `SELECT`/status `UPDATE` on `orders.refund_instructions`; strictly DENIED on `orders.orders`).
 - NEVER imports `internal/orders` or `internal/httpapi`.
 - Uses `domain.Clock` (never `time.Now()` directly) so provider replay windows and timeouts stay deterministic.
-- Never silently retries an `AMBIGUOUS` operation with a fresh provider key; resolve via `ProviderClient.LookupByIdempotencyKey` / reconciliation.
-- Namespace all external provider idempotency keys by `tenant_id` (and `payment_id` for captures) via `ProviderAuthKey`/`ProviderCaptureKey`.
+- Persist deterministic `RefundID` and tenant-namespaced `ProviderRefundKey` BEFORE outbound provider calls; never resubmit blindly past the 24h replay window (lookup or escalate to `NEEDS_RECONCILIATION`).
+- Namespace all external provider idempotency keys by `tenant_id` via `ProviderAuthKey`/`ProviderCaptureKey`/`ProviderRefundKey`.

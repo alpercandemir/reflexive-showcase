@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/platform"
@@ -145,6 +146,61 @@ func (s *Service) DispatchOrder(ctx context.Context, tenantID domain.TenantID, i
 		)
 	}
 	return o, nil
+}
+
+func (s *Service) CancelOrder(ctx context.Context, in CancelOrderInput) (CancelOrderResult, error) {
+	tid, err := domain.NewTenantID(string(in.TenantID))
+	if err != nil {
+		return CancelOrderResult{}, err
+	}
+	cid, err := domain.NewCustomerID(string(in.CustomerID))
+	if err != nil {
+		return CancelOrderResult{}, err
+	}
+	oid, err := domain.NewOrderID(string(in.OrderID))
+	if err != nil {
+		return CancelOrderResult{}, err
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = "customer_requested_before_dispatch"
+	}
+
+	res, created, err := s.store.CancelOrder(ctx, tid, cid, oid, reason, s.clock.Now())
+	if err != nil {
+		return CancelOrderResult{}, err
+	}
+	if created {
+		s.metrics.Inc("orders_cancelled_total")
+		s.logger.Info("order cancelled",
+			"correlation_id", domain.CorrelationIDFromContext(ctx),
+			"tenant_id", string(tid),
+			"order_id", string(oid),
+			"cancellation_id", res.RefundInstruction.CancellationID,
+			"refund_id", string(res.RefundInstruction.RefundID),
+		)
+	}
+	return res, nil
+}
+
+func (s *Service) CountRefundInstructions(ctx context.Context, tenantID domain.TenantID, orderID domain.OrderID) (int, error) {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return 0, err
+	}
+	oid, err := domain.NewOrderID(string(orderID))
+	if err != nil {
+		return 0, err
+	}
+	return s.store.CountRefundInstructions(ctx, tid, oid)
+}
+
+func (s *Service) SetBeforeCancelCommitHook(fn func()) {
+	s.store.SetBeforeCancelCommitHook(fn)
+}
+
+func (s *Service) SetBeforeDispatchCommitHook(fn func()) {
+	s.store.SetBeforeDispatchCommitHook(fn)
 }
 
 func (s *Service) AuditEvents(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) ([]string, error) {

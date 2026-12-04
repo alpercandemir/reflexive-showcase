@@ -289,6 +289,26 @@ func (s *Service) HandleWebhook(ctx context.Context, wh WebhookInput) (bool, err
 	wh.AmountMinor = money.AmountMinor
 	wh.Currency = money.Currency
 
+	if wh.EventType == "refund.confirmed" {
+		processed, matched, confirmedNow, err := s.store.ApplyRefundWebhookTx(ctx, wh, s.clock.Now())
+		if err != nil {
+			return false, err
+		}
+		if !processed {
+			s.metrics.Inc("webhooks_deduplicated_total")
+			return false, nil
+		}
+		if !matched {
+			s.metrics.Inc("webhooks_unmatched_total")
+			return true, nil
+		}
+		if confirmedNow {
+			s.metrics.Inc("refunds_confirmed_total")
+		}
+		s.metrics.Inc("webhooks_processed_total")
+		return true, nil
+	}
+
 	processed, matched, capturedPayment, err := s.store.ApplyWebhookTx(ctx, wh, s.clock.Now())
 	if err != nil {
 		return false, err
@@ -427,6 +447,33 @@ func (s *Service) AuditEvents(ctx context.Context, tenantID domain.TenantID, pay
 		return nil, err
 	}
 	return s.store.AuditEvents(ctx, tid, paymentID)
+}
+
+func (s *Service) ListRefundsByOrder(ctx context.Context, tenantID domain.TenantID, orderID domain.OrderID) ([]Refund, error) {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return nil, err
+	}
+	oid, err := domain.NewOrderID(string(orderID))
+	if err != nil {
+		return nil, err
+	}
+	return s.store.ListRefundsByOrder(ctx, tid, oid)
+}
+
+func (s *Service) ListOpenReconciliationTasks(ctx context.Context, tenantID domain.TenantID) ([]ReconciliationTask, error) {
+	if tenantID != "" {
+		tid, err := domain.NewTenantID(string(tenantID))
+		if err != nil {
+			return nil, err
+		}
+		return s.store.ListOpenReconciliationTasks(ctx, tid)
+	}
+	return s.store.ListOpenReconciliationTasks(ctx, "")
+}
+
+func (s *Service) EnsureRefundRecordForTest(ctx context.Context, r Refund) (Refund, bool, error) {
+	return s.store.EnsureRefundRecord(ctx, r)
 }
 
 func detachedPersistCtx(ctx context.Context) (context.Context, context.CancelFunc) {

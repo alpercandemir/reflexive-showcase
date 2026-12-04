@@ -54,6 +54,9 @@ func (m *Metrics) Get(name string) int64 {
 }
 
 func (m *Metrics) RenderPrometheus() string {
+	if m == nil {
+		return ""
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	keys := make([]string, 0, len(m.counters))

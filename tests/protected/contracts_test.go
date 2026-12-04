@@ -27,6 +27,7 @@ type apiContract struct {
 		Method                 string   `json:"method"`
 		Path                   string   `json:"path"`
 		SuccessStatus          int      `json:"success_status"`
+		RequestRequiredFields  []string `json:"request_required_fields"`
 		ResponseRequiredFields []string `json:"response_required_fields"`
 	} `json:"endpoints"`
 }
@@ -61,7 +62,13 @@ func TestProtectedOrderAPIContract(t *testing.T) {
 		t.Fatalf("/metrics want 200, got %d", resp.StatusCode)
 	}
 
-	// Verify POST /v1/orders required response fields from contracts/order-api.json
+	// Missing required request field must fail with 400
+	resp, _ = env.req(t, http.MethodPost, "/v1/orders", h, map[string]any{"customer_id": "cust_1"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing money fields should return 400, got %d", resp.StatusCode)
+	}
+
+	// Verify POST /v1/orders required response fields
 	resp, body := env.req(t, http.MethodPost, "/v1/orders", h, map[string]any{
 		"customer_id":  "cust_1",
 		"amount_minor": 2100,
@@ -96,6 +103,13 @@ func TestProtectedOrderAPIContract(t *testing.T) {
 	_ = json.Unmarshal(body, &auth)
 	payID := auth["id"].(string)
 
+	// Verify GET /v1/payments/{id}
+	resp, body = env.req(t, http.MethodGet, "/v1/payments/"+payID, h, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/payments/{id} want 200, got %d", resp.StatusCode)
+	}
+	assertFieldsPresent(t, body, findRequiredFields(t, contract, "GET", "/v1/payments/{id}"))
+
 	// Verify POST /v1/payments/{id}/capture
 	resp, body = env.req(t, http.MethodPost, "/v1/payments/"+payID+"/capture", h, map[string]any{
 		"idempotency_key": "contract_cap_1",
@@ -104,6 +118,25 @@ func TestProtectedOrderAPIContract(t *testing.T) {
 		t.Fatalf("POST capture want 200, got %d (%s)", resp.StatusCode, body)
 	}
 	assertFieldsPresent(t, body, findRequiredFields(t, contract, "POST", "/v1/payments/{id}/capture"))
+
+	// Verify POST /v1/webhooks/provider contract validation
+	resp, _ = env.req(t, http.MethodPost, "/v1/webhooks/provider", nil, map[string]any{
+		"event_id":     "evt_missing_fields",
+		"provider_ref": "prov_ref_1",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("webhook missing event_type/amount/currency should return 400, got %d", resp.StatusCode)
+	}
+	resp, _ = env.req(t, http.MethodPost, "/v1/webhooks/provider", nil, map[string]any{
+		"event_id":     "evt_valid_contract",
+		"event_type":   "payment.captured",
+		"provider_ref": "prov_unknown_ok",
+		"amount_minor": 2100,
+		"currency":     "USD",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid webhook want 200, got %d", resp.StatusCode)
+	}
 
 	// Verify POST /v1/orders/{id}/dispatch
 	resp, body = env.req(t, http.MethodPost, "/v1/orders/"+orderID+"/dispatch", h, nil)

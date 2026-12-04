@@ -21,7 +21,7 @@ permissions:
 env:
   GO_VERSION: "1.24.2"
   BASELINE_PATHS: "tests/protected tests/architecture contracts go.mod go.sum"
-  PROTECTED_PATHS: "tests/protected tests/architecture contracts db/init/00_roles.sql .github scripts/verify.sh scripts/verify_baseline.sh Makefile go.mod go.sum AGENTS.md"
+  PROTECTED_PATHS: "tests/protected tests/architecture contracts db/init/00_roles.sql db/migrations .github scripts/verify.sh scripts/verify_baseline.sh Makefile go.mod go.sum AGENTS.md"
 
 jobs:
   verify-pr:
@@ -144,8 +144,8 @@ jobs:
           set -euo pipefail
           BASE_REF="origin/${{ github.base_ref }}"
           for path in ${BASELINE_PATHS}; do
-            rm -rf -- "${path}"
             if git cat-file -e "${BASE_REF}:${path}" 2>/dev/null; then
+              rm -rf -- "${path}"
               git checkout "${BASE_REF}" -- "${path}"
             fi
           done

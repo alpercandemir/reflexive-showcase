@@ -3,6 +3,8 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -149,17 +151,27 @@ func (s *Server) handleAuthorizePayment(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeOptionalJSON(r.Body, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json payload")
 		return
 	}
-	if req.IdempotencyKey == "" {
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
 	o, err := s.orders.GetOrder(r.Context(), tenantID, domain.OrderID(r.PathValue("id")))
 	if err != nil {
 		writeDomainError(w, err)
+		return
+	}
+	if o.Status != orders.StatusCreated {
+		// Allow idempotent replay of the original authorize key, but block new authorizations on non-CREATED orders.
+		existing, found, err := s.payments.GetPaymentByIdempotencyKey(r.Context(), tenantID, req.IdempotencyKey)
+		if err == nil && found && existing.OrderID == o.ID {
+			writeJSON(w, http.StatusCreated, existing)
+			return
+		}
+		writeDomainError(w, fmt.Errorf("%w: cannot authorize payment for order in status %s", domain.ErrConflict, o.Status))
 		return
 	}
 	p, err := s.payments.Authorize(r.Context(), payments.AuthorizeInput{
@@ -185,11 +197,11 @@ func (s *Server) handleCapturePayment(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IdempotencyKey string `json:"idempotency_key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeOptionalJSON(r.Body, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json payload")
 		return
 	}
-	if req.IdempotencyKey == "" {
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	}
 
@@ -211,7 +223,17 @@ func (s *Server) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	p, err := s.payments.GetPayment(r.Context(), tenantID, domain.PaymentID(r.PathValue("id")))
+	paymentID := domain.PaymentID(r.PathValue("id"))
+	if cust := strings.TrimSpace(r.Header.Get("X-Customer-ID")); cust != "" {
+		p, err := s.payments.GetPaymentForCustomer(r.Context(), tenantID, domain.CustomerID(cust), paymentID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+		return
+	}
+	p, err := s.payments.GetPayment(r.Context(), tenantID, paymentID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -234,6 +256,14 @@ func (s *Server) handleProviderWebhook(w http.ResponseWriter, r *http.Request) {
 		"event_id":  req.EventID,
 		"processed": processed,
 	})
+}
+
+func decodeOptionalJSON(body io.Reader, dst any) error {
+	err := json.NewDecoder(body).Decode(dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
 }
 
 func requireTenant(r *http.Request) (domain.TenantID, error) {

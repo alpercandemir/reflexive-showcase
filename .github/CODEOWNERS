@@ -9,9 +9,10 @@
 /tests/architecture/ @alpercandemir
 /contracts/ @alpercandemir
 
-# Local/CI verification scripts, DB role boundary setup, build surface, dependency lockfile, and agent router
+# Local/CI verification scripts, DB role boundary & schema migrations, build surface, dependency lockfile, and agent router
 /scripts/verify* @alpercandemir
 /db/init/ @alpercandemir
+/db/migrations/ @alpercandemir
 /Makefile @alpercandemir
 /go.mod @alpercandemir
 /go.sum @alpercandemir

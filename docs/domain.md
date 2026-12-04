@@ -34,11 +34,12 @@ stateDiagram-v2
     PENDING --> AUTHORIZED: provider authorizes
     PENDING --> REJECTED: provider declines
     PENDING --> AMBIGUOUS: provider timeout / unknown outcome
-    AUTHORIZED --> CAPTURED: provider captures
-    AUTHORIZED --> AMBIGUOUS: capture timeout / unknown outcome
-    AMBIGUOUS --> AUTHORIZED: reconcile confirms auth
+    AUTHORIZED --> CAPTURING: capture claimed under row lock
+    CAPTURING --> CAPTURED: provider captures
+    CAPTURING --> AMBIGUOUS: capture timeout / unknown outcome
+    AMBIGUOUS --> AUTHORIZED: reconcile confirms auth or no capture
     AMBIGUOUS --> CAPTURED: reconcile confirms capture
-    AMBIGUOUS --> FAILED: reconcile confirms no charge
+    AMBIGUOUS --> FAILED: reconcile confirms no auth
 ```
 
 ## Hard Invariants

@@ -35,6 +35,12 @@ func TestImportBoundaries(t *testing.T) {
 			"github.com/jackc/pgx",
 			"net/http",
 		},
+		"internal/platform": {
+			modulePrefix + "internal/orders",
+			modulePrefix + "internal/payments",
+			modulePrefix + "internal/provider",
+			modulePrefix + "internal/httpapi",
+		},
 		"internal/orders": {
 			modulePrefix + "internal/payments",
 			modulePrefix + "internal/provider",
@@ -93,6 +99,7 @@ func TestNoFloatingPointMoneyInDomainModules(t *testing.T) {
 		"internal/orders",
 		"internal/payments",
 		"internal/provider",
+		"internal/httpapi",
 	}
 
 	fset := token.NewFileSet()
@@ -181,19 +188,31 @@ func TestDatabaseRoleBoundaryEnforcement(t *testing.T) {
 		t.Fatalf("run migrations: %v", err)
 	}
 
-	// 1. orders_role MUST be denied writing to payments.payments
-	_, err = pools.Orders.Exec(ctx, `
-		INSERT INTO payments.payments (id, tenant_id, order_id, customer_id, amount_minor, currency, status, idempotency_key, created_at, updated_at)
-		VALUES ('pay_illegal', 't1', 'o1', 'c1', 100, 'USD', 'PENDING', 'k1', NOW(), NOW())
-	`)
-	assertInsufficientPrivilege(t, "orders_role -> payments.payments", err)
+	// 1. orders_role MUST be denied SELECT/INSERT/UPDATE/DELETE on payments.*
+	_, err = pools.Orders.Exec(ctx, `SELECT count(*) FROM payments.payments`)
+	assertInsufficientPrivilege(t, "orders_role SELECT payments.payments", err)
 
-	// 2. payments_role MUST be denied mutating orders.orders
+	_, err = pools.Orders.Exec(ctx, `
+		INSERT INTO payments.payments (id, tenant_id, order_id, customer_id, amount_minor, currency, status, idempotency_key, provider_auth_key, created_at, updated_at)
+		VALUES ('pay_illegal', 't1', 'o1', 'c1', 100, 'USD', 'PENDING', 'k1', 't1:auth:k1', NOW(), NOW())
+	`)
+	assertInsufficientPrivilege(t, "orders_role INSERT payments.payments", err)
+
+	_, err = pools.Orders.Exec(ctx, `DELETE FROM payments.audit_events`)
+	assertInsufficientPrivilege(t, "orders_role DELETE payments.audit_events", err)
+
+	// 2. payments_role MUST be denied SELECT/INSERT/UPDATE/DELETE on orders.orders & orders.audit_events
+	_, err = pools.Payments.Exec(ctx, `SELECT count(*) FROM orders.orders`)
+	assertInsufficientPrivilege(t, "payments_role SELECT orders.orders", err)
+
 	_, err = pools.Payments.Exec(ctx, `
 		INSERT INTO orders.orders (id, tenant_id, customer_id, amount_minor, currency, status, created_at, updated_at)
 		VALUES ('ord_illegal', 't1', 'c1', 100, 'USD', 'CREATED', NOW(), NOW())
 	`)
-	assertInsufficientPrivilege(t, "payments_role -> orders.orders", err)
+	assertInsufficientPrivilege(t, "payments_role INSERT orders.orders", err)
+
+	_, err = pools.Payments.Exec(ctx, `UPDATE orders.orders SET status = 'PAID'`)
+	assertInsufficientPrivilege(t, "payments_role UPDATE orders.orders", err)
 }
 
 func TestProtectedWorkflowSecurityGuardrails(t *testing.T) {
@@ -206,7 +225,6 @@ func TestProtectedWorkflowSecurityGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read protected-verify.yml: %v", err)
 	}
-	// Strip YAML comments before checking active code lines.
 	var activeLines []string
 	for _, line := range strings.Split(string(wfBytes), "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "#") {
@@ -238,7 +256,7 @@ func TestProtectedWorkflowSecurityGuardrails(t *testing.T) {
 	}
 }
 
-func TestMarkdownLocalLinksExist(t *testing.T) {
+func TestMarkdownLocalLinksAndAgentRoutesExist(t *testing.T) {
 	root, err := platform.FindRepoRoot()
 	if err != nil {
 		t.Fatalf("find repo root: %v", err)
@@ -262,6 +280,23 @@ func TestMarkdownLocalLinksExist(t *testing.T) {
 			if _, err := os.Stat(resolved); err != nil {
 				t.Errorf("broken local link in %s -> %s", rel, target)
 			}
+		}
+	}
+
+	// Verify routed repo paths cited in AGENTS.md backticks exist on disk.
+	agentsRaw, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	routeRe := regexp.MustCompile("`((?:README\\.md|Makefile|docs/[^`\\s]+|contracts/[^`\\s]*|internal/[^`\\s]+|tests/[^`\\s]+))`")
+	matches := routeRe.FindAllStringSubmatch(string(agentsRaw), -1)
+	if len(matches) < 5 {
+		t.Fatalf("expected >=5 routed repo paths in AGENTS.md, found %d", len(matches))
+	}
+	for _, m := range matches {
+		p := strings.TrimRight(m[1], "*")
+		if _, err := os.Stat(filepath.Join(root, p)); err != nil {
+			t.Errorf("broken routed path in AGENTS.md: %s", m[1])
 		}
 	}
 }

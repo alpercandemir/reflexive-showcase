@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/platform"
@@ -39,16 +40,20 @@ func NewService(store *Store, providerClient ProviderClient, clock domain.Clock,
 }
 
 func (s *Service) Authorize(ctx context.Context, in AuthorizeInput) (Payment, error) {
-	if _, err := domain.NewTenantID(string(in.TenantID)); err != nil {
+	tenantID, err := domain.NewTenantID(string(in.TenantID))
+	if err != nil {
 		return Payment{}, err
 	}
-	if _, err := domain.NewOrderID(string(in.OrderID)); err != nil {
+	orderID, err := domain.NewOrderID(string(in.OrderID))
+	if err != nil {
 		return Payment{}, err
 	}
-	if _, err := domain.NewCustomerID(string(in.CustomerID)); err != nil {
+	customerID, err := domain.NewCustomerID(string(in.CustomerID))
+	if err != nil {
 		return Payment{}, err
 	}
-	if strings.TrimSpace(in.IdempotencyKey) == "" {
+	idempKey := strings.TrimSpace(in.IdempotencyKey)
+	if idempKey == "" {
 		return Payment{}, fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation)
 	}
 	money, err := domain.NewMoney(in.Money.AmountMinor, in.Money.Currency)
@@ -58,16 +63,17 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeInput) (Payment, er
 
 	now := s.clock.Now()
 	candidate := Payment{
-		ID:             domain.PaymentID(domain.GenerateID("pay")),
-		TenantID:       in.TenantID,
-		OrderID:        in.OrderID,
-		CustomerID:     in.CustomerID,
-		AmountMinor:    money.AmountMinor,
-		Currency:       money.Currency,
-		Status:         StatusPending,
-		IdempotencyKey: strings.TrimSpace(in.IdempotencyKey),
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:              domain.PaymentID(domain.GenerateID("pay")),
+		TenantID:        tenantID,
+		OrderID:         orderID,
+		CustomerID:      customerID,
+		AmountMinor:     money.AmountMinor,
+		Currency:        money.Currency,
+		Status:          StatusPending,
+		IdempotencyKey:  idempKey,
+		ProviderAuthKey: ProviderAuthKey(tenantID, idempKey),
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 
 	p, created, err := s.store.CreatePending(ctx, candidate)
@@ -75,30 +81,41 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeInput) (Payment, er
 		return Payment{}, err
 	}
 	if !created {
-		// Idempotent replay: return existing record without issuing a duplicate call.
+		if p.OrderID != orderID || p.AmountMinor != money.AmountMinor || p.Currency != money.Currency {
+			return Payment{}, fmt.Errorf("%w: idempotency_key %q was already used for a different order or amount", domain.ErrConflict, idempKey)
+		}
 		return p, nil
 	}
 
-	rec, err := s.provider.Authorize(ctx, p.IdempotencyKey, money)
+	rec, err := s.provider.Authorize(ctx, p.ProviderAuthKey, money)
+	persistCtx, cancel := detachedPersistCtx(ctx)
+	defer cancel()
+
 	p.UpdatedAt = s.clock.Now()
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrProviderDeclined):
 			p.Status = StatusRejected
 			p.LastError = err.Error()
-			_ = s.store.UpdatePayment(ctx, p, "payment.rejected", map[string]any{"error": err.Error()})
+			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.rejected", map[string]any{"error": err.Error()}); uerr != nil {
+				return Payment{}, fmt.Errorf("persist rejected payment: %w", uerr)
+			}
 			s.metrics.Inc("payments_rejected_total")
 			return p, nil
 		case errors.Is(err, domain.ErrAmbiguousOutcome), errors.Is(err, domain.ErrProviderDown):
 			p.Status = StatusAmbiguous
 			p.LastError = err.Error()
-			_ = s.store.UpdatePayment(ctx, p, "payment.ambiguous", map[string]any{"phase": "authorize", "error": err.Error()})
+			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.ambiguous", map[string]any{"phase": "authorize", "error": err.Error()}); uerr != nil {
+				return Payment{}, fmt.Errorf("persist ambiguous authorize: %w", uerr)
+			}
 			s.metrics.Inc("payments_ambiguous_total")
 			return p, nil
 		default:
 			p.Status = StatusFailed
 			p.LastError = err.Error()
-			_ = s.store.UpdatePayment(ctx, p, "payment.failed", map[string]any{"error": err.Error()})
+			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.failed", map[string]any{"error": err.Error()}); uerr != nil {
+				return Payment{}, fmt.Errorf("persist failed authorize: %w", uerr)
+			}
 			return p, err
 		}
 	}
@@ -106,59 +123,69 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeInput) (Payment, er
 	p.Status = StatusAuthorized
 	p.ProviderAuthRef = rec.ProviderRef
 	p.LastError = ""
-	if err := s.store.UpdatePayment(ctx, p, "payment.authorized", map[string]any{"provider_auth_ref": rec.ProviderRef}); err != nil {
+	updated, err := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending, StatusAmbiguous}, "payment.authorized", map[string]any{"provider_auth_ref": rec.ProviderRef})
+	if err != nil {
 		return Payment{}, err
+	}
+	if !updated {
+		return s.store.Get(persistCtx, p.TenantID, p.ID)
 	}
 	s.metrics.Inc("payments_authorized_total")
 	return p, nil
 }
 
 func (s *Service) Capture(ctx context.Context, in CaptureInput) (Payment, error) {
-	if strings.TrimSpace(in.IdempotencyKey) == "" {
-		return Payment{}, fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation)
-	}
-	p, err := s.store.Get(ctx, in.TenantID, in.PaymentID)
+	tenantID, err := domain.NewTenantID(string(in.TenantID))
 	if err != nil {
 		return Payment{}, err
 	}
+	paymentID, err := domain.NewPaymentID(string(in.PaymentID))
+	if err != nil {
+		return Payment{}, err
+	}
+	captureKey := strings.TrimSpace(in.IdempotencyKey)
+	if captureKey == "" {
+		return Payment{}, fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation)
+	}
 
-	// Idempotent replay on already captured payment.
-	if p.Status == StatusCaptured {
-		if p.CaptureIdempKey == in.IdempotencyKey || p.CaptureIdempKey == "" {
-			return p, nil
+	p, alreadyCaptured, err := s.store.ClaimCapture(ctx, tenantID, paymentID, captureKey, s.clock.Now())
+	if err != nil {
+		return Payment{}, err
+	}
+	if alreadyCaptured {
+		// Ensure idempotent order-paid notification succeeds even if an earlier attempt dropped after capture commit.
+		if s.orderPaidNotifier != nil {
+			if err := s.orderPaidNotifier(ctx, p.TenantID, p.OrderID); err != nil {
+				return p, fmt.Errorf("notify order paid on capture replay: %w", err)
+			}
 		}
 		return p, nil
 	}
-	if p.Status == StatusAmbiguous {
-		return Payment{}, fmt.Errorf("%w: payment %s is ambiguous and requires reconciliation before retrying", domain.ErrConflict, p.ID)
-	}
-	if p.Status != StatusAuthorized {
-		return Payment{}, fmt.Errorf("%w: cannot capture payment in status %s", domain.ErrInvalidTransition, p.Status)
-	}
-
-	// Persist stable capture idempotency key BEFORE calling the external provider
-	// so recovery/reconciliation knows the exact key even on timeout or crash.
-	if p.CaptureIdempKey == "" {
-		p.CaptureIdempKey = strings.TrimSpace(in.IdempotencyKey)
-		p.UpdatedAt = s.clock.Now()
-		if err := s.store.UpdatePayment(ctx, p, "payment.capture_started", map[string]any{
-			"capture_idempotency_key": p.CaptureIdempKey,
-		}); err != nil {
-			return Payment{}, err
-		}
-	}
 
 	money := domain.Money{AmountMinor: p.AmountMinor, Currency: p.Currency}
-	rec, err := s.provider.Capture(ctx, p.ProviderAuthRef, p.CaptureIdempKey, money)
+	rec, err := s.provider.Capture(ctx, p.ProviderAuthRef, p.ProviderCaptureKey, money)
+	persistCtx, cancel := detachedPersistCtx(ctx)
+	defer cancel()
+
 	p.UpdatedAt = s.clock.Now()
 	if err != nil {
 		if errors.Is(err, domain.ErrAmbiguousOutcome) || errors.Is(err, domain.ErrProviderDown) {
 			p.Status = StatusAmbiguous
 			p.LastError = err.Error()
-			_ = s.store.UpdatePayment(ctx, p, "payment.ambiguous", map[string]any{"phase": "capture", "error": err.Error()})
+			updated, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.ambiguous", map[string]any{"phase": "capture", "error": err.Error()})
+			if uerr != nil {
+				return Payment{}, fmt.Errorf("persist ambiguous capture: %w", uerr)
+			}
+			if !updated {
+				return s.store.Get(persistCtx, p.TenantID, p.ID)
+			}
 			s.metrics.Inc("payments_ambiguous_total")
 			return p, nil
 		}
+		// Non-ambiguous provider error (e.g., declined/validation): return to AUTHORIZED if still CAPTURING.
+		p.Status = StatusAuthorized
+		p.LastError = err.Error()
+		_, _ = s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.capture_failed", map[string]any{"error": err.Error()})
 		return Payment{}, err
 	}
 
@@ -166,16 +193,24 @@ func (s *Service) Capture(ctx context.Context, in CaptureInput) (Payment, error)
 	p.CapturedAmountMinor = rec.AmountMinor
 	p.ProviderCaptureRef = rec.ProviderRef
 	p.LastError = ""
-	if err := s.store.UpdatePayment(ctx, p, "payment.captured", map[string]any{
+	updated, err := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing, StatusAmbiguous}, "payment.captured", map[string]any{
 		"provider_capture_ref":  rec.ProviderRef,
 		"captured_amount_minor": rec.AmountMinor,
-	}); err != nil {
+	})
+	if err != nil {
 		return Payment{}, err
 	}
-	s.metrics.Inc("payments_captured_total")
+	if !updated {
+		p, err = s.store.Get(persistCtx, p.TenantID, p.ID)
+		if err != nil {
+			return Payment{}, err
+		}
+	} else {
+		s.metrics.Inc("payments_captured_total")
+	}
 
 	if s.orderPaidNotifier != nil {
-		if err := s.orderPaidNotifier(ctx, p.TenantID, p.OrderID); err != nil {
+		if err := s.orderPaidNotifier(persistCtx, p.TenantID, p.OrderID); err != nil {
 			return p, fmt.Errorf("notify order paid: %w", err)
 		}
 	}
@@ -183,68 +218,91 @@ func (s *Service) Capture(ctx context.Context, in CaptureInput) (Payment, error)
 }
 
 func (s *Service) GetPayment(ctx context.Context, tenantID domain.TenantID, id domain.PaymentID) (Payment, error) {
-	return s.store.Get(ctx, tenantID, id)
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return Payment{}, err
+	}
+	pid, err := domain.NewPaymentID(string(id))
+	if err != nil {
+		return Payment{}, err
+	}
+	return s.store.Get(ctx, tid, pid)
+}
+
+func (s *Service) GetPaymentForCustomer(ctx context.Context, tenantID domain.TenantID, customerID domain.CustomerID, id domain.PaymentID) (Payment, error) {
+	cid, err := domain.NewCustomerID(string(customerID))
+	if err != nil {
+		return Payment{}, err
+	}
+	p, err := s.GetPayment(ctx, tenantID, id)
+	if err != nil {
+		return Payment{}, err
+	}
+	if p.CustomerID != cid {
+		return Payment{}, fmt.Errorf("%w: customer does not own payment", domain.ErrForbidden)
+	}
+	return p, nil
 }
 
 func (s *Service) GetPaymentByOrderID(ctx context.Context, tenantID domain.TenantID, orderID domain.OrderID) (Payment, error) {
-	return s.store.GetByOrderID(ctx, tenantID, orderID)
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return Payment{}, err
+	}
+	return s.store.GetByOrderID(ctx, tid, orderID)
+}
+
+func (s *Service) GetPaymentByIdempotencyKey(ctx context.Context, tenantID domain.TenantID, key string) (Payment, bool, error) {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return Payment{}, false, err
+	}
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return Payment{}, false, nil
+	}
+	return s.store.FindByIdempotencyKey(ctx, tid, key)
 }
 
 func (s *Service) HandleWebhook(ctx context.Context, wh WebhookInput) (bool, error) {
-	if strings.TrimSpace(wh.EventID) == "" || strings.TrimSpace(wh.ProviderRef) == "" {
-		return false, fmt.Errorf("%w: event_id and provider_ref are required", domain.ErrValidation)
+	wh.EventID = strings.TrimSpace(wh.EventID)
+	wh.EventType = strings.TrimSpace(wh.EventType)
+	wh.ProviderRef = strings.TrimSpace(wh.ProviderRef)
+	wh.IdempotencyKey = strings.TrimSpace(wh.IdempotencyKey)
+	if wh.EventID == "" || wh.EventType == "" || wh.ProviderRef == "" {
+		return false, fmt.Errorf("%w: event_id, event_type, and provider_ref are required", domain.ErrValidation)
 	}
-	isNew, err := s.store.RecordWebhookIfNew(ctx, wh, s.clock.Now())
+	money, err := domain.NewMoney(wh.AmountMinor, wh.Currency)
 	if err != nil {
 		return false, err
 	}
-	if !isNew {
+	wh.AmountMinor = money.AmountMinor
+	wh.Currency = money.Currency
+
+	processed, matched, capturedPayment, err := s.store.ApplyWebhookTx(ctx, wh, s.clock.Now())
+	if err != nil {
+		return false, err
+	}
+	if !processed {
 		s.metrics.Inc("webhooks_deduplicated_total")
 		return false, nil
 	}
-
-	p, err := s.store.FindByProviderRefOrKey(ctx, wh.ProviderRef, wh.IdempotencyKey)
-	if errors.Is(err, domain.ErrNotFound) {
+	if !matched {
 		s.metrics.Inc("webhooks_unmatched_total")
 		return true, nil
 	}
-	if err != nil {
-		return false, err
-	}
 
-	p.UpdatedAt = s.clock.Now()
-	switch wh.EventType {
-	case "payment.authorized":
-		if p.Status == StatusAmbiguous || p.Status == StatusPending {
-			p.Status = StatusAuthorized
-			p.ProviderAuthRef = wh.ProviderRef
-			p.LastError = ""
-			if err := s.store.UpdatePayment(ctx, p, "payment.webhook_authorized", map[string]any{"event_id": wh.EventID}); err != nil {
-				return false, err
-			}
-		}
-	case "payment.captured":
-		if p.Status == StatusAmbiguous || p.Status == StatusAuthorized {
-			p.Status = StatusCaptured
-			p.ProviderCaptureRef = wh.ProviderRef
-			p.CapturedAmountMinor = wh.AmountMinor
-			p.LastError = ""
-			if err := s.store.UpdatePayment(ctx, p, "payment.webhook_captured", map[string]any{"event_id": wh.EventID}); err != nil {
-				return false, err
-			}
-			if s.orderPaidNotifier != nil {
-				if err := s.orderPaidNotifier(ctx, p.TenantID, p.OrderID); err != nil {
-					return false, err
-				}
-			}
+	if capturedPayment != nil && s.orderPaidNotifier != nil {
+		if err := s.orderPaidNotifier(ctx, capturedPayment.TenantID, capturedPayment.OrderID); err != nil {
+			return false, fmt.Errorf("notify order paid after webhook: %w", err)
 		}
 	}
 	s.metrics.Inc("webhooks_processed_total")
 	return true, nil
 }
 
-// ReconcileAmbiguousPayments resolves ambiguous authorize/capture states via provider lookup
-// instead of blindly resubmitting external transfers.
+// ReconcileAmbiguousPayments resolves ambiguous/interrupted authorize or capture states via
+// provider lookup using tenant-namespaced keys instead of blind resubmission.
 func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResult, error) {
 	list, err := s.store.ListAmbiguous(ctx)
 	if err != nil {
@@ -254,8 +312,8 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 	var res ReconcileResult
 	for _, p := range list {
 		res.Checked++
-		if p.CaptureIdempKey != "" {
-			matches, err := s.provider.LookupByIdempotencyKey(ctx, provider.OpCapture, p.CaptureIdempKey)
+		if p.ProviderCaptureKey != "" {
+			matches, err := s.provider.LookupByIdempotencyKey(ctx, provider.OpCapture, p.ProviderCaptureKey)
 			if err != nil {
 				res.StillAmbiguous++
 				continue
@@ -267,35 +325,44 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 				p.CapturedAmountMinor = rec.AmountMinor
 				p.LastError = ""
 				p.UpdatedAt = s.clock.Now()
-				if err := s.store.UpdatePayment(ctx, p, "payment.reconciled_captured", map[string]any{
+				updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous, StatusCapturing}, "payment.reconciled_captured", map[string]any{
 					"provider_capture_ref": rec.ProviderRef,
-				}); err != nil {
+				})
+				if err != nil {
 					return res, err
 				}
-				if s.orderPaidNotifier != nil {
-					_ = s.orderPaidNotifier(ctx, p.TenantID, p.OrderID)
+				if updated {
+					if s.orderPaidNotifier != nil {
+						if err := s.orderPaidNotifier(ctx, p.TenantID, p.OrderID); err != nil {
+							return res, fmt.Errorf("notify order paid for reconciled payment %s: %w", p.ID, err)
+						}
+					}
+					res.ResolvedCapture++
+					s.metrics.Inc("payments_reconciled_total")
 				}
-				res.ResolvedCapture++
-				s.metrics.Inc("payments_reconciled_total")
 				continue
 			}
 			if len(matches) == 0 {
-				// Provider never committed the capture; safe to return to AUTHORIZED.
 				p.Status = StatusAuthorized
+				p.CaptureIdempKey = ""
+				p.ProviderCaptureKey = ""
 				p.LastError = "reconciled: no capture found at provider"
 				p.UpdatedAt = s.clock.Now()
-				if err := s.store.UpdatePayment(ctx, p, "payment.reconciled_no_capture", map[string]any{}); err != nil {
+				updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous, StatusCapturing}, "payment.reconciled_no_capture", map[string]any{})
+				if err != nil {
 					return res, err
 				}
-				res.ResolvedToAuth++
-				s.metrics.Inc("payments_reconciled_total")
+				if updated {
+					res.ResolvedToAuth++
+					s.metrics.Inc("payments_reconciled_total")
+				}
 				continue
 			}
 			res.StillAmbiguous++
 			continue
 		}
 
-		matches, err := s.provider.LookupByIdempotencyKey(ctx, provider.OpAuthorize, p.IdempotencyKey)
+		matches, err := s.provider.LookupByIdempotencyKey(ctx, provider.OpAuthorize, p.ProviderAuthKey)
 		if err != nil {
 			res.StillAmbiguous++
 			continue
@@ -306,25 +373,43 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 			p.ProviderAuthRef = rec.ProviderRef
 			p.LastError = ""
 			p.UpdatedAt = s.clock.Now()
-			if err := s.store.UpdatePayment(ctx, p, "payment.reconciled_authorized", map[string]any{
+			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous}, "payment.reconciled_authorized", map[string]any{
 				"provider_auth_ref": rec.ProviderRef,
-			}); err != nil {
+			})
+			if err != nil {
 				return res, err
 			}
-			res.ResolvedToAuth++
-			s.metrics.Inc("payments_reconciled_total")
+			if updated {
+				res.ResolvedToAuth++
+				s.metrics.Inc("payments_reconciled_total")
+			}
 		} else if len(matches) == 0 {
 			p.Status = StatusFailed
 			p.LastError = "reconciled: no authorization found at provider"
 			p.UpdatedAt = s.clock.Now()
-			if err := s.store.UpdatePayment(ctx, p, "payment.reconciled_failed", map[string]any{}); err != nil {
+			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous}, "payment.reconciled_failed", map[string]any{})
+			if err != nil {
 				return res, err
 			}
-			res.ResolvedFailed++
-			s.metrics.Inc("payments_reconciled_total")
+			if updated {
+				res.ResolvedFailed++
+				s.metrics.Inc("payments_reconciled_total")
+			}
 		} else {
 			res.StillAmbiguous++
 		}
 	}
 	return res, nil
+}
+
+func (s *Service) AuditEvents(ctx context.Context, tenantID domain.TenantID, paymentID domain.PaymentID) ([]AuditRecord, error) {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return nil, err
+	}
+	return s.store.AuditEvents(ctx, tid, paymentID)
+}
+
+func detachedPersistCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }

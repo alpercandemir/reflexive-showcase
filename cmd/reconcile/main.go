@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/orders"
@@ -15,6 +17,9 @@ import (
 )
 
 func main() {
+	stateFileFlag := flag.String("provider-state", strings.TrimSpace(os.Getenv("PROVIDER_STATE_FILE")), "path to shared provider simulator state JSON ledger")
+	flag.Parse()
+
 	ctx := domain.WithCorrelationID(context.Background(), "corr_cli_reconcile")
 	logger := platform.NewLogger(os.Stderr)
 
@@ -23,6 +28,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	statePath := *stateFileFlag
+	if statePath == "" {
+		statePath = filepath.Join(root, "tmp", "provider_state.json")
+	}
+
+	// Fail closed if provider state file does not exist; never reconcile against an empty unseeded simulator.
+	sim, err := provider.NewSimulatorWithStateFile(domain.RealClock{}, statePath, true)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: cannot reconcile without existing provider ledger (%s): %v\n", statePath, err)
+		os.Exit(1)
+	}
+
 	pools, err := platform.OpenPools(ctx, platform.DBConfigFromEnv())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -37,7 +54,6 @@ func main() {
 
 	clock := domain.RealClock{}
 	metrics := platform.NewMetrics()
-	sim := provider.NewSimulator(clock)
 	orderSvc := orders.NewService(orders.NewStore(pools.Orders), clock, logger, metrics)
 	paymentSvc := payments.NewService(
 		payments.NewStore(pools.Payments),

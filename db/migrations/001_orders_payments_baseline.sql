@@ -34,9 +34,11 @@ CREATE TABLE IF NOT EXISTS payments.payments (
     amount_minor BIGINT NOT NULL CHECK (amount_minor > 0),
     captured_amount_minor BIGINT NOT NULL DEFAULT 0 CHECK (captured_amount_minor >= 0 AND captured_amount_minor <= amount_minor),
     currency CHAR(3) NOT NULL CHECK (currency = UPPER(currency)),
-    status TEXT NOT NULL CHECK (status IN ('PENDING', 'AUTHORIZED', 'CAPTURED', 'REJECTED', 'AMBIGUOUS', 'FAILED')),
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'AUTHORIZED', 'CAPTURING', 'CAPTURED', 'REJECTED', 'AMBIGUOUS', 'FAILED')),
     idempotency_key TEXT NOT NULL,
+    provider_auth_key TEXT NOT NULL,
     provider_auth_ref TEXT,
+    provider_capture_key TEXT,
     provider_capture_ref TEXT,
     capture_idempotency_key TEXT,
     last_error TEXT,
@@ -45,8 +47,14 @@ CREATE TABLE IF NOT EXISTS payments.payments (
     UNIQUE (tenant_id, idempotency_key)
 );
 
+-- Enforce at most one non-terminal (or captured) payment per order at the database layer.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_one_active_per_order
+    ON payments.payments (tenant_id, order_id)
+    WHERE status IN ('PENDING', 'AUTHORIZED', 'CAPTURING', 'CAPTURED', 'AMBIGUOUS');
+
 CREATE INDEX IF NOT EXISTS idx_payments_tenant_order ON payments.payments (tenant_id, order_id);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON payments.payments (status);
+CREATE INDEX IF NOT EXISTS idx_payments_provider_keys ON payments.payments (provider_auth_key, provider_capture_key);
 
 CREATE TABLE IF NOT EXISTS payments.webhook_events (
     event_id TEXT PRIMARY KEY,

@@ -32,10 +32,12 @@ func NewService(store *Store, clock domain.Clock, logger *slog.Logger, metrics *
 }
 
 func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (Order, error) {
-	if _, err := domain.NewTenantID(string(in.TenantID)); err != nil {
+	tenantID, err := domain.NewTenantID(string(in.TenantID))
+	if err != nil {
 		return Order{}, err
 	}
-	if _, err := domain.NewCustomerID(string(in.CustomerID)); err != nil {
+	customerID, err := domain.NewCustomerID(string(in.CustomerID))
+	if err != nil {
 		return Order{}, err
 	}
 	money, err := domain.NewMoney(in.Money.AmountMinor, in.Money.Currency)
@@ -46,8 +48,8 @@ func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (Order, 
 	now := s.clock.Now()
 	o := Order{
 		ID:          domain.OrderID(domain.GenerateID("ord")),
-		TenantID:    in.TenantID,
-		CustomerID:  in.CustomerID,
+		TenantID:    tenantID,
+		CustomerID:  customerID,
 		AmountMinor: money.AmountMinor,
 		Currency:    money.Currency,
 		Status:      StatusCreated,
@@ -69,49 +71,79 @@ func (s *Service) CreateOrder(ctx context.Context, in CreateOrderInput) (Order, 
 }
 
 func (s *Service) GetOrder(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) (Order, error) {
-	if _, err := domain.NewTenantID(string(tenantID)); err != nil {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
 		return Order{}, err
 	}
-	if _, err := domain.NewOrderID(string(id)); err != nil {
+	oid, err := domain.NewOrderID(string(id))
+	if err != nil {
 		return Order{}, err
 	}
-	return s.store.Get(ctx, tenantID, id)
+	return s.store.Get(ctx, tid, oid)
 }
 
 func (s *Service) GetOrderForCustomer(ctx context.Context, tenantID domain.TenantID, customerID domain.CustomerID, id domain.OrderID) (Order, error) {
+	cid, err := domain.NewCustomerID(string(customerID))
+	if err != nil {
+		return Order{}, err
+	}
 	o, err := s.GetOrder(ctx, tenantID, id)
 	if err != nil {
 		return Order{}, err
 	}
-	if o.CustomerID != customerID {
+	if o.CustomerID != cid {
 		return Order{}, fmt.Errorf("%w: customer does not own order", domain.ErrForbidden)
 	}
 	return o, nil
 }
 
 func (s *Service) MarkPaid(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) (Order, error) {
-	o, err := s.store.TransitionStatus(ctx, tenantID, id, StatusPaid, s.clock.Now())
+	tid, err := domain.NewTenantID(string(tenantID))
 	if err != nil {
 		return Order{}, err
 	}
-	s.metrics.Inc("orders_marked_paid_total")
+	oid, err := domain.NewOrderID(string(id))
+	if err != nil {
+		return Order{}, err
+	}
+	o, changed, err := s.store.TransitionStatus(ctx, tid, oid, StatusPaid, s.clock.Now())
+	if err != nil {
+		return Order{}, err
+	}
+	if changed {
+		s.metrics.Inc("orders_marked_paid_total")
+	}
 	return o, nil
 }
 
 func (s *Service) DispatchOrder(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) (Order, error) {
-	o, err := s.store.TransitionStatus(ctx, tenantID, id, StatusDispatched, s.clock.Now())
+	tid, err := domain.NewTenantID(string(tenantID))
 	if err != nil {
 		return Order{}, err
 	}
-	s.metrics.Inc("orders_dispatched_total")
-	s.logger.Info("order dispatched",
-		"correlation_id", domain.CorrelationIDFromContext(ctx),
-		"tenant_id", string(o.TenantID),
-		"order_id", string(o.ID),
-	)
+	oid, err := domain.NewOrderID(string(id))
+	if err != nil {
+		return Order{}, err
+	}
+	o, changed, err := s.store.TransitionStatus(ctx, tid, oid, StatusDispatched, s.clock.Now())
+	if err != nil {
+		return Order{}, err
+	}
+	if changed {
+		s.metrics.Inc("orders_dispatched_total")
+		s.logger.Info("order dispatched",
+			"correlation_id", domain.CorrelationIDFromContext(ctx),
+			"tenant_id", string(o.TenantID),
+			"order_id", string(o.ID),
+		)
+	}
 	return o, nil
 }
 
 func (s *Service) AuditEvents(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) ([]string, error) {
-	return s.store.AuditEvents(ctx, tenantID, id)
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return nil, err
+	}
+	return s.store.AuditEvents(ctx, tid, id)
 }

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
@@ -40,7 +41,16 @@ func main() {
 	clock := domain.RealClock{}
 	metrics := platform.NewMetrics()
 	flags := platform.NewFeatureFlags()
-	sim := provider.NewSimulator(clock)
+
+	statePath := strings.TrimSpace(os.Getenv("PROVIDER_STATE_FILE"))
+	if statePath == "" {
+		statePath = filepath.Join(root, "tmp", "provider_state.json")
+	}
+	sim, err := provider.NewSimulatorWithStateFile(clock, statePath, false)
+	if err != nil {
+		logger.Error("initialize provider simulator state", "path", statePath, "error", err)
+		os.Exit(1)
+	}
 
 	orderSvc := orders.NewService(orders.NewStore(pools.Orders), clock, logger, metrics)
 	paymentSvc := payments.NewService(
@@ -61,7 +71,7 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	logger.Info("starting order-payment service", "addr", srv.Addr)
+	logger.Info("starting order-payment service", "addr", srv.Addr, "provider_state_file", statePath)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		logger.Error("server exited", "error", err)
 		os.Exit(1)

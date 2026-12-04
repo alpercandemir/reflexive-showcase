@@ -2,7 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +35,7 @@ const (
 // FaultRule injects deterministic external provider behavior on matching calls.
 type FaultRule struct {
 	Mode              FaultMode
-	RemainingFailures int // 0 means always apply (or apply once for timeout-after-commit unless >1)
+	RemainingFailures int // 0 means persist indefinitely; >0 decrements per call and clears at 0
 	WebhookDelay      time.Duration
 	SuppressWebhook   bool
 	DuplicateWebhooks int
@@ -60,12 +64,19 @@ type ScheduledWebhook struct {
 	Delivered      bool      `json:"delivered"`
 }
 
+type persistedState struct {
+	Seq     int64             `json:"seq"`
+	Records []*ProviderRecord `json:"records"`
+}
+
 // Simulator behaves like an external payment processor with independent ledger state,
-// replay window expiry, fault injection, and delayed/duplicate webhooks.
+// replay window expiry, fault injection, delayed/duplicate webhooks, and optional file persistence
+// so separate processes (e.g., cmd/server and cmd/reconcile) inspect the same provider ledger.
 type Simulator struct {
 	mu           sync.Mutex
 	clock        domain.Clock
 	replayWindow time.Duration
+	stateFile    string
 	seq          atomic.Int64
 
 	recordsByRef  map[string]*ProviderRecord
@@ -91,6 +102,59 @@ func NewSimulator(clock domain.Clock) *Simulator {
 		callCount:     make(map[OperationKind]int),
 		transferCount: make(map[OperationKind]int),
 	}
+}
+
+// NewSimulatorWithStateFile creates a simulator backed by a JSON ledger file.
+// If mustExist is true and the file does not exist, an error is returned to prevent
+// reconciling against an empty uninitialized ledger.
+func NewSimulatorWithStateFile(clock domain.Clock, path string, mustExist bool) (*Simulator, error) {
+	sim := NewSimulator(clock)
+	sim.stateFile = path
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !mustExist {
+			return sim, nil
+		}
+		return nil, fmt.Errorf("load provider state file %s: %w", path, err)
+	}
+	var st persistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, fmt.Errorf("parse provider state file %s: %w", path, err)
+	}
+	sim.seq.Store(st.Seq)
+	for _, rec := range st.Records {
+		cp := *rec
+		sim.recordsByRef[cp.ProviderRef] = &cp
+		sim.idempIndex[string(cp.Kind)+":"+cp.IdempotencyKey] = &cp
+		sim.transferCount[cp.Kind]++
+	}
+	return sim, nil
+}
+
+func (s *Simulator) persistLocked() error {
+	if s.stateFile == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.stateFile), 0o755); err != nil {
+		return err
+	}
+	recs := make([]*ProviderRecord, 0, len(s.recordsByRef))
+	for _, r := range s.recordsByRef {
+		cp := *r
+		recs = append(recs, &cp)
+	}
+	raw, err := json.MarshalIndent(persistedState{
+		Seq:     s.seq.Load(),
+		Records: recs,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.stateFile + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.stateFile)
 }
 
 func (s *Simulator) SetReplayWindow(d time.Duration) {
@@ -150,8 +214,6 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 
 	compositeKey := string(kind) + ":" + idempotencyKey
 	if existing, ok := s.idempIndex[compositeKey]; ok {
-		// Provider only deduplicates within its idempotency replay window!
-		// After expiry, a blind retry creates a SECOND real transfer at the provider.
 		if now.Sub(existing.CreatedAt) <= s.replayWindow {
 			return *existing, nil
 		}
@@ -183,11 +245,13 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 	s.recordsByRef[ref] = rec
 	s.idempIndex[compositeKey] = rec
 	s.transferCount[kind]++
+	if err := s.persistLocked(); err != nil {
+		return ProviderRecord{}, fmt.Errorf("persist provider state: %w", err)
+	}
 
 	s.enqueueWebhooksLocked(rec, webhookType, rule, now)
 
 	if rule != nil && rule.Mode == FaultTimeoutAfterCommit {
-		// External side effect HAS committed, but the caller loses the response!
 		return ProviderRecord{}, fmt.Errorf("%w: network reply dropped after provider commit", domain.ErrAmbiguousOutcome)
 	}
 	return *rec, nil
@@ -237,12 +301,8 @@ func (s *Simulator) enqueueWebhooksLocked(rec *ProviderRecord, eventType string,
 	baseEventID := fmt.Sprintf("evt_%s_%d", rec.ProviderRef, s.seq.Add(1))
 	for i := 0; i < copies; i++ {
 		evtID := baseEventID
-		if i > 0 {
-			// Emit both identical duplicate event IDs and distinct-ID redeliveries if needed:
-			// First duplicate keeps same EventID to test exact dedupe; further ones get distinct IDs.
-			if i > 1 {
-				evtID = fmt.Sprintf("%s_redeliv_%d", baseEventID, i)
-			}
+		if i > 1 {
+			evtID = fmt.Sprintf("%s_redeliv_%d", baseEventID, i)
 		}
 		s.webhooks = append(s.webhooks, &ScheduledWebhook{
 			EventID:        evtID,
@@ -256,8 +316,6 @@ func (s *Simulator) enqueueWebhooksLocked(rec *ProviderRecord, eventType string,
 	}
 }
 
-// LookupByIdempotencyKey queries the provider ledger for all transfers matching an idempotency key,
-// even after the replay window has expired (safe reconciliation path).
 func (s *Simulator) LookupByIdempotencyKey(_ context.Context, kind OperationKind, idempotencyKey string) ([]ProviderRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -270,7 +328,6 @@ func (s *Simulator) LookupByIdempotencyKey(_ context.Context, kind OperationKind
 	return matches, nil
 }
 
-// PopDueWebhooks returns all undelivered webhooks whose DeliverAt <= clock.Now().
 func (s *Simulator) PopDueWebhooks() []ScheduledWebhook {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -285,7 +342,6 @@ func (s *Simulator) PopDueWebhooks() []ScheduledWebhook {
 	return due
 }
 
-// ScheduleManualWebhook lets scenarios inject delayed, duplicate, or out-of-order callbacks explicitly.
 func (s *Simulator) ScheduleManualWebhook(wh ScheduledWebhook) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

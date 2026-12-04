@@ -2,6 +2,7 @@ package payments
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
@@ -13,6 +14,7 @@ type Status string
 const (
 	StatusPending    Status = "PENDING"
 	StatusAuthorized Status = "AUTHORIZED"
+	StatusCapturing  Status = "CAPTURING"
 	StatusCaptured   Status = "CAPTURED"
 	StatusRejected   Status = "REJECTED"
 	StatusAmbiguous  Status = "AMBIGUOUS"
@@ -29,12 +31,25 @@ type Payment struct {
 	Currency            string            `json:"currency"`
 	Status              Status            `json:"status"`
 	IdempotencyKey      string            `json:"idempotency_key"`
+	ProviderAuthKey     string            `json:"-"`
 	ProviderAuthRef     string            `json:"provider_auth_ref,omitempty"`
+	ProviderCaptureKey  string            `json:"-"`
 	ProviderCaptureRef  string            `json:"provider_capture_ref,omitempty"`
 	CaptureIdempKey     string            `json:"capture_idempotency_key,omitempty"`
 	LastError           string            `json:"last_error,omitempty"`
 	CreatedAt           time.Time         `json:"created_at"`
 	UpdatedAt           time.Time         `json:"updated_at"`
+}
+
+// ProviderAuthKey namespaces a caller idempotency key with tenant_id so distinct tenants
+// can never collide inside the external payment provider's idempotency index.
+func ProviderAuthKey(tenantID domain.TenantID, key string) string {
+	return fmt.Sprintf("%s:auth:%s", tenantID, key)
+}
+
+// ProviderCaptureKey namespaces a capture idempotency key with tenant_id and payment_id.
+func ProviderCaptureKey(tenantID domain.TenantID, paymentID domain.PaymentID, key string) string {
+	return fmt.Sprintf("%s:cap:%s:%s", tenantID, paymentID, key)
 }
 
 type AuthorizeInput struct {

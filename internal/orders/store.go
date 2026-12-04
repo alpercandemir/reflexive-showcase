@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
@@ -58,13 +59,14 @@ func (s *Store) Get(ctx context.Context, tenantID domain.TenantID, id domain.Ord
 	return scanOrder(row)
 }
 
-func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, id domain.OrderID, target Status, now time.Time) (Order, error) {
+// TransitionStatus atomically advances an order under a row lock and reports whether the state changed.
+func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, id domain.OrderID, target Status, now time.Time) (Order, bool, error) {
 	if tenantID == "" {
-		return Order{}, fmt.Errorf("%w: tenant_id required", domain.ErrValidation)
+		return Order{}, false, fmt.Errorf("%w: tenant_id required", domain.ErrValidation)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Order{}, fmt.Errorf("begin transition order: %w", err)
+		return Order{}, false, fmt.Errorf("begin transition order: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -76,16 +78,15 @@ func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, 
 	`, string(tenantID), string(id))
 	o, err := scanOrder(row)
 	if err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 
-	// Idempotent transition if already in target state (e.g., repeated paid confirmation)
 	if o.Status == target {
-		return o, tx.Commit(ctx)
+		return o, false, tx.Commit(ctx)
 	}
 
 	if err := ValidateTransition(o.Status, target); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 
 	o.Status = target
@@ -105,19 +106,20 @@ func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, 
 		WHERE tenant_id = $1 AND id = $2
 	`, string(tenantID), string(id), string(o.Status), o.UpdatedAt, o.PaidAt, o.DispatchedAt)
 	if err != nil {
-		return Order{}, fmt.Errorf("update order status: %w", err)
+		return Order{}, false, fmt.Errorf("update order status: %w", err)
 	}
 
-	if err := appendAuditTx(ctx, tx, tenantID, id, fmt.Sprintf("order.%s", string(target)), map[string]any{
+	eventName := "order." + strings.ToLower(string(target))
+	if err := appendAuditTx(ctx, tx, tenantID, id, eventName, map[string]any{
 		"status": string(target),
 	}, now); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return Order{}, err
+		return Order{}, false, err
 	}
-	return o, nil
+	return o, true, nil
 }
 
 func (s *Store) AuditEvents(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) ([]string, error) {

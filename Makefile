@@ -4,7 +4,7 @@ DATABASE_PORT ?= 5439
 export DATABASE_HOST
 export DATABASE_PORT
 
-.PHONY: bootstrap up down reset dev build lint test verify verify-baseline reconcile demo
+.PHONY: bootstrap up down reset dev build lint test verify verify-baseline redteam reconcile demo
 
 bootstrap:
 	@go mod download
@@ -37,6 +37,9 @@ verify:
 
 verify-baseline:
 	@./scripts/verify_baseline.sh
+
+redteam:
+	@./scripts/redteam_selftest.sh
 
 dev: up
 	@go run ./cmd/server

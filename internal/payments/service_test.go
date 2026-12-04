@@ -112,3 +112,14 @@ func TestPartialRefundMatches(t *testing.T) {
 		t.Fatalf("expected different explicit reason to fail match")
 	}
 }
+
+func TestReplayFailedRefundError(t *testing.T) {
+	err := replayFailedRefundError(Refund{LastError: "provider declined REFUND"})
+	if !errors.Is(err, domain.ErrProviderDeclined) {
+		t.Fatalf("expected ErrProviderDeclined, got %v", err)
+	}
+	errEmpty := replayFailedRefundError(Refund{})
+	if !errors.Is(errEmpty, domain.ErrProviderDeclined) {
+		t.Fatalf("expected ErrProviderDeclined for empty LastError, got %v", errEmpty)
+	}
+}

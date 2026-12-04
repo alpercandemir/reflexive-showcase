@@ -320,7 +320,7 @@ func (s *Store) CreatePendingPartialRefund(ctx context.Context, r Refund) (Refun
 	}
 
 	// Re-check idempotency key under the payment row lock so concurrent identical replays never hit
-	// a false ceiling conflict after the winner commits.
+	// a false ceiling conflict or cancellation rejection after the winner commits.
 	row = tx.QueryRow(ctx, `
 		SELECT `+refundSelectCols+`
 		FROM payments.refunds
@@ -330,6 +330,22 @@ func (s *Store) CreatePendingPartialRefund(ctx context.Context, r Refund) (Refun
 		return existing, "", false, tx.Commit(ctx)
 	} else if !errors.Is(err, domain.ErrNotFound) {
 		return Refund{}, "", false, err
+	}
+
+	// Close CancelOrder vs CreatePartialRefund TOCTOU: reject new partial refunds if a cancellation
+	// refund instruction already exists in orders.refund_instructions (narrow SELECT granted to payments_role).
+	var hasCancelInstruction bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM orders.refund_instructions
+			WHERE tenant_id = $1 AND order_id = $2
+		)
+	`, string(r.TenantID), string(r.OrderID)).Scan(&hasCancelInstruction); err != nil {
+		return Refund{}, "", false, fmt.Errorf("check cancellation refund instruction: %w", err)
+	}
+	if hasCancelInstruction {
+		return Refund{}, "", false, fmt.Errorf("%w: order %s already has a cancellation refund instruction", domain.ErrInvalidTransition, r.OrderID)
 	}
 
 	if payStatus != string(StatusCaptured) || capturedMinor <= 0 || payCaptureRef == "" {
@@ -356,14 +372,18 @@ func (s *Store) CreatePendingPartialRefund(ctx context.Context, r Refund) (Refun
 	}
 
 	r.PaymentID = domain.PaymentID(payID)
+	if r.SubmittedAt == nil {
+		t := r.CreatedAt
+		r.SubmittedAt = &t
+	}
 	_, err = tx.Exec(ctx, `
 		INSERT INTO payments.refunds (
 			id, tenant_id, order_id, payment_id, cancellation_id, idempotency_key, reason,
-			amount_minor, currency, status, provider_refund_key, created_at, updated_at
+			amount_minor, currency, status, provider_refund_key, submitted_at, created_at, updated_at
 		)
-		VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12)
+		VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 	`, string(r.ID), string(r.TenantID), string(r.OrderID), string(r.PaymentID), r.IdempotencyKey,
-		r.Reason, r.AmountMinor, r.Currency, string(r.Status), r.ProviderRefundKey, r.CreatedAt, r.UpdatedAt)
+		r.Reason, r.AmountMinor, r.Currency, string(r.Status), r.ProviderRefundKey, r.SubmittedAt, r.CreatedAt, r.UpdatedAt)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -572,7 +592,7 @@ func (s *Store) ListPreDeadlineRefunds(ctx context.Context, submittedBefore time
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+refundSelectCols+`
 		FROM payments.refunds
-		WHERE status IN ('SUBMITTED', 'AMBIGUOUS')
+		WHERE status IN ('PENDING', 'SUBMITTED', 'AMBIGUOUS')
 		  AND submitted_at IS NOT NULL
 		  AND submitted_at <= $1
 		ORDER BY submitted_at ASC

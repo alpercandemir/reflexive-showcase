@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
@@ -20,6 +21,9 @@ type Service struct {
 	logger            *slog.Logger
 	metrics           *platform.Metrics
 	orderPaidNotifier OrderPaidNotifier
+
+	hookMu                        sync.Mutex
+	simulatePartialCrashAfterCall bool
 }
 
 func NewService(store *Store, providerClient ProviderClient, clock domain.Clock, logger *slog.Logger, metrics *platform.Metrics, notifier OrderPaidNotifier) *Service {
@@ -466,9 +470,29 @@ func (s *Service) ListRefundsByOrder(ctx context.Context, tenantID domain.Tenant
 
 const defaultPartialRefundReason = "support_partial_refund"
 
+// SetSimulatePartialRefundCrashOnce causes the next CreatePartialRefund outbound provider call
+// to return an error before persisting the provider response, simulating a process crash while
+// the row remains PENDING with submitted_at set.
+func (s *Service) SetSimulatePartialRefundCrashOnce(enable bool) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.simulatePartialCrashAfterCall = enable
+}
+
+func (s *Service) consumePartialCrashFlag() bool {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	if s.simulatePartialCrashAfterCall {
+		s.simulatePartialCrashAfterCall = false
+		return true
+	}
+	return false
+}
+
 // LookupPartialRefundReplay checks whether an idempotency key already belongs to a partial refund
 // for this tenant. Returns (existing, true, nil) on exact replay, ErrConflict on payload mismatch,
-// and (Refund{}, false, nil) if the key has not been seen yet.
+// ErrProviderDeclined on replay of a previously declined (FAILED) refund, and (Refund{}, false, nil)
+// if the key has not been seen yet.
 func (s *Service) LookupPartialRefundReplay(ctx context.Context, in PartialRefundInput) (Refund, bool, error) {
 	tid, oid, idempKey, money, rawReason, err := validatePartialRefundInput(in)
 	if err != nil {
@@ -481,13 +505,17 @@ func (s *Service) LookupPartialRefundReplay(ctx context.Context, in PartialRefun
 	if !partialRefundMatches(existing, oid, money, rawReason) {
 		return Refund{}, false, fmt.Errorf("%w: idempotency_key %q was already used for a different order, amount, currency, or reason", domain.ErrConflict, idempKey)
 	}
+	if existing.Status == RefundStatusFailed {
+		return Refund{}, true, replayFailedRefundError(existing)
+	}
 	return existing, true, nil
 }
 
 // CreatePartialRefund creates and submits a support-initiated partial refund against a CAPTURED payment.
-// It persists a stable RefundID and tenant-namespaced ProviderRefundKey BEFORE calling the external provider,
-// enforces SUM(non-failed refunds) <= captured_amount_minor under a PostgreSQL payment row lock, and fails
-// closed to AMBIGUOUS on provider timeouts/503s for lookup-based reconciliation (never blind retries).
+// It atomically persists a stable RefundID, tenant-namespaced ProviderRefundKey, and submitted_at
+// BEFORE calling the external provider, enforces SUM(non-failed refunds) <= captured_amount_minor
+// and cancellation exclusion under a PostgreSQL payment row lock, and fails closed to AMBIGUOUS on
+// provider timeouts/503s for lookup-based reconciliation (never blind retries).
 func (s *Service) CreatePartialRefund(ctx context.Context, in PartialRefundInput) (Refund, bool, error) {
 	tid, oid, idempKey, money, rawReason, err := validatePartialRefundInput(in)
 	if err != nil {
@@ -499,6 +527,7 @@ func (s *Service) CreatePartialRefund(ctx context.Context, in PartialRefundInput
 	}
 
 	now := s.clock.Now()
+	submittedAt := now
 	refundID := domain.RefundID(domain.GenerateID("ref"))
 	candidate := Refund{
 		ID:                refundID,
@@ -510,6 +539,7 @@ func (s *Service) CreatePartialRefund(ctx context.Context, in PartialRefundInput
 		Currency:          money.Currency,
 		Status:            RefundStatusPending,
 		ProviderRefundKey: ProviderRefundKey(tid, refundID),
+		SubmittedAt:       &submittedAt,
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
@@ -522,21 +552,16 @@ func (s *Service) CreatePartialRefund(ctx context.Context, in PartialRefundInput
 		if !partialRefundMatches(ref, oid, money, rawReason) {
 			return Refund{}, false, fmt.Errorf("%w: idempotency_key %q was already used for a different order, amount, currency, or reason", domain.ErrConflict, idempKey)
 		}
+		if ref.Status == RefundStatusFailed {
+			return Refund{}, false, replayFailedRefundError(ref)
+		}
 		return ref, false, nil
 	}
 
-	attemptTime := s.clock.Now()
-	claimed, err := s.store.MarkRefundSubmittedAttempt(ctx, ref.TenantID, ref.ID, attemptTime)
-	if err != nil {
-		return Refund{}, false, fmt.Errorf("mark partial refund attempt: %w", err)
-	}
-	if !claimed {
-		reloaded, rerr := s.store.GetRefund(ctx, ref.TenantID, ref.ID)
-		return reloaded, true, rerr
-	}
-	ref.SubmittedAt = &attemptTime
-
 	rec, err := s.provider.Refund(ctx, captureRef, ref.ProviderRefundKey, money)
+	if s.consumePartialCrashFlag() {
+		return Refund{}, false, fmt.Errorf("simulated server crash after outbound partial refund call")
+	}
 	persistCtx, cancel := detachedPersistCtx(ctx)
 	defer cancel()
 	doneTime := s.clock.Now()
@@ -734,6 +759,13 @@ func partialRefundMatches(existing Refund, orderID domain.OrderID, money domain.
 		return false
 	}
 	return true
+}
+
+func replayFailedRefundError(ref Refund) error {
+	if ref.LastError != "" {
+		return fmt.Errorf("%w: %s", domain.ErrProviderDeclined, ref.LastError)
+	}
+	return domain.ErrProviderDeclined
 }
 
 func (s *Service) ListOpenReconciliationTasks(ctx context.Context, tenantID domain.TenantID) ([]ReconciliationTask, error) {

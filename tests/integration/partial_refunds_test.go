@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/alpercandemir/reflexive-showcase/internal/orders"
 	"github.com/alpercandemir/reflexive-showcase/internal/payments"
 	"github.com/alpercandemir/reflexive-showcase/internal/provider"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func createCapturedOrder(t *testing.T, env *testEnv, ctx context.Context, tenant domain.TenantID, cust domain.CustomerID, amount int64, currency, suffix string, dispatch bool) (orders.Order, payments.Payment) {
@@ -375,12 +377,13 @@ func TestPartialRefundsConcurrentCeilingProtection(t *testing.T) {
 	}
 
 	// 3. 5-way concurrent identical-key replay ($30.00 x 5 with SAME key on $50.00 order):
-	// All 5 must succeed with the EXACT same RefundID (0 false ceiling conflicts!) and strictly 1 provider transfer!
+	// Strictly 1x 201 Created + 4x 200 OK, all returning the exact same RefundID, CONFIRMED status,
+	// and strictly 1 provider transfer of 3000!
 	ordDup, payDup := createCapturedOrder(t, env, ctx, "tenant_acme", "cust_dup5", 5000, "USD", "conc_dup_key", false)
 	startDup := make(chan struct{})
 	var wgDup sync.WaitGroup
 	dupCodes := make([]int, 5)
-	dupIDs := make([]domain.RefundID, 5)
+	dupRefs := make([]payments.Refund, 5)
 	for i := 0; i < 5; i++ {
 		wgDup.Add(1)
 		go func(idx int) {
@@ -393,21 +396,53 @@ func TestPartialRefundsConcurrentCeilingProtection(t *testing.T) {
 				"idempotency_key": "same_key_burst",
 			})
 			dupCodes[idx] = resp.StatusCode
-			var r payments.Refund
-			_ = json.Unmarshal(raw, &r)
-			dupIDs[idx] = r.ID
+			_ = json.Unmarshal(raw, &dupRefs[idx])
 		}(i)
 	}
 	close(startDup)
 	wgDup.Wait()
 
+	createdDup, okDup := 0, 0
 	for i, c := range dupCodes {
-		if c != http.StatusCreated && c != http.StatusOK {
+		switch c {
+		case http.StatusCreated:
+			createdDup++
+			if dupRefs[i].Status != payments.RefundStatusConfirmed || dupRefs[i].ProviderRefundRef == "" {
+				t.Fatalf("201 winner goroutine %d expected CONFIRMED with provider_refund_ref, got %+v", i, dupRefs[i])
+			}
+		case http.StatusOK:
+			okDup++
+			if dupRefs[i].Status != payments.RefundStatusConfirmed && dupRefs[i].Status != payments.RefundStatusPending {
+				t.Fatalf("200 replay goroutine %d unexpected status %+v", i, dupRefs[i])
+			}
+		default:
 			t.Fatalf("concurrent identical-key goroutine %d got HTTP %d (codes=%v)", i, c, dupCodes)
 		}
-		if dupIDs[i] == "" || dupIDs[i] != dupIDs[0] {
-			t.Fatalf("concurrent identical-key returned mismatched RefundIDs: %v", dupIDs)
+		if dupRefs[i].ID == "" || dupRefs[i].ID != dupRefs[0].ID {
+			t.Fatalf("concurrent identical-key returned mismatched RefundIDs: %+v", dupRefs)
 		}
+	}
+	if createdDup != 1 || okDup != 4 {
+		t.Fatalf("concurrent identical-key expected strictly 1x201 and 4x200, got created=%d ok=%d (codes=%v)", createdDup, okDup, dupCodes)
+	}
+	storedDup, err := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ordDup.ID)
+	if err != nil || len(storedDup) != 1 || storedDup[0].Status != payments.RefundStatusConfirmed || storedDup[0].ProviderRefundRef == "" {
+		t.Fatalf("expected 1 CONFIRMED persisted refund after burst, got %+v (err=%v)", storedDup, err)
+	}
+	// Follow-up sequential replay must return 200 OK with CONFIRMED status and the exact same ID/ref.
+	respReplay, rawReplay := env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ordDup.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    3000,
+		"currency":        "USD",
+		"reason":          "retry_click",
+		"idempotency_key": "same_key_burst",
+	})
+	if respReplay.StatusCode != http.StatusOK {
+		t.Fatalf("post-burst replay want 200, got %d (%s)", respReplay.StatusCode, rawReplay)
+	}
+	var postReplay payments.Refund
+	_ = json.Unmarshal(rawReplay, &postReplay)
+	if postReplay.ID != storedDup[0].ID || postReplay.Status != payments.RefundStatusConfirmed || postReplay.ProviderRefundRef != storedDup[0].ProviderRefundRef {
+		t.Fatalf("post-burst replay expected CONFIRMED %+v, got %+v", storedDup[0], postReplay)
 	}
 	transfersDup := env.sim.TransfersForParent(provider.OpRefund, payDup.ProviderCaptureRef)
 	if len(transfersDup) != 1 || transfersDup[0].AmountMinor != 3000 {
@@ -585,7 +620,8 @@ func TestPartialRefundAmbiguousReconciliationAndLateWebhook(t *testing.T) {
 		t.Fatalf("expected refund.ambiguous, refund.reconciled_confirmed, and refund.late_webhook_acknowledged audits, got %+v", audits)
 	}
 
-	// Verify provider DECLINE marks refund FAILED (422) and does NOT consume the refundable ceiling.
+	// Verify provider DECLINE marks refund FAILED (422), replays consistently as 422 with 0 extra
+	// provider calls, rejects payload mismatch with 409, and does NOT consume the refundable ceiling.
 	env.sim.SetFaultRule(provider.OpRefund, "", provider.FaultRule{
 		Mode:              provider.FaultDecline,
 		RemainingFailures: 1,
@@ -597,7 +633,31 @@ func TestPartialRefundAmbiguousReconciliationAndLateWebhook(t *testing.T) {
 		"idempotency_key": "part_declined_1",
 	})
 	if resp.StatusCode != http.StatusUnprocessableEntity {
-		t.Fatalf("provider decline want 422, got %d (%s)", resp.StatusCode, raw)
+		t.Fatalf("provider decline attempt 1 want 422, got %d (%s)", resp.StatusCode, raw)
+	}
+	// Replay of the exact same declined idempotency_key MUST also return 422 with 0 extra provider calls
+	// (RemainingFailures is now 0, so calling the provider again would have created transfer #2!).
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    3200,
+		"currency":        "USD",
+		"reason":          "declined_attempt",
+		"idempotency_key": "part_declined_1",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("provider decline replay want 422, got %d (%s)", resp.StatusCode, raw)
+	}
+	if env.sim.TransferCount(provider.OpRefund) != 1 {
+		t.Fatalf("replaying declined idempotency_key must issue 0 extra provider calls/transfers, got %d", env.sim.TransferCount(provider.OpRefund))
+	}
+	// Reusing the declined idempotency_key with a different amount MUST still return 409 Conflict.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    1000,
+		"currency":        "USD",
+		"reason":          "declined_attempt",
+		"idempotency_key": "part_declined_1",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("reusing declined key with mismatched amount want 409, got %d (%s)", resp.StatusCode, raw)
 	}
 	// Because the declined refund is FAILED, the full remaining $32.00 (5000 - 1800) is still refundable!
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
@@ -858,5 +918,236 @@ func TestPartialRefundTenantStatusAndValidationBoundaries(t *testing.T) {
 	// Zero external refund transfers should have been issued across all rejected requests!
 	if env.sim.TransferCount(provider.OpRefund) != 0 {
 		t.Fatalf("expected 0 provider refund transfers for all rejected boundary calls, got %d", env.sim.TransferCount(provider.OpRefund))
+	}
+}
+
+// Regression test for Finding #1:
+// CreatePendingPartialRefund persists submitted_at atomically on INSERT (no zombie PENDING row with submitted_at IS NULL),
+// and SweepPreDeadlineRefunds recovers crashed/stale PENDING partial refunds cleanly without duplicate transfers.
+func TestPartialRefundCrashPendingRecoveryByPreDeadlineSweep(t *testing.T) {
+	t.Run("crash_after_provider_commit_recovered_by_pre_deadline_sweep", func(t *testing.T) {
+		env := setupEnv(t)
+		ctx := domain.WithCorrelationID(context.Background(), "corr_partial_crash_sweep")
+
+		ord, _ := createCapturedOrder(t, env, ctx, "tenant_acme", "cust_crash", 5000, "USD", "pr_crash", true)
+
+		// Suppress webhook so recovery must happen strictly through SweepPreDeadlineRefunds.
+		env.sim.SetFaultRule(provider.OpRefund, "", provider.FaultRule{
+			SuppressWebhook:   true,
+			RemainingFailures: 1,
+		})
+		env.paymentSvc.SetSimulatePartialRefundCrashOnce(true)
+
+		_, _, err := env.paymentSvc.CreatePartialRefund(ctx, payments.PartialRefundInput{
+			TenantID:       "tenant_acme",
+			OrderID:        ord.ID,
+			Money:          domain.Money{AmountMinor: 1200, Currency: "USD"},
+			Reason:         "crashed_partial",
+			IdempotencyKey: "part_crash_pending_1",
+		})
+		if err == nil {
+			t.Fatalf("expected simulated crash error")
+		}
+
+		// Row MUST already have status=PENDING and non-nil submitted_at committed atomically!
+		refs, err := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ord.ID)
+		if err != nil || len(refs) != 1 {
+			t.Fatalf("expected 1 persisted partial refund after crash, got %+v (err=%v)", refs, err)
+		}
+		if refs[0].Status != payments.RefundStatusPending || refs[0].SubmittedAt == nil || refs[0].ProviderRefundRef != "" {
+			t.Fatalf("expected PENDING refund with atomic submitted_at set, got %+v", refs[0])
+		}
+		if env.sim.TransferCount(provider.OpRefund) != 1 {
+			t.Fatalf("expected 1 committed provider transfer before crash, got %d", env.sim.TransferCount(provider.OpRefund))
+		}
+
+		// Advance clock 8m -> SweepPreDeadlineRefunds confirms via read-only lookup with 0 extra transfers.
+		env.clock.Advance(8 * time.Minute)
+		sweepRes, err := env.paymentSvc.SweepPreDeadlineRefunds(ctx, 7*time.Minute)
+		if err != nil || sweepRes.Confirmed != 1 || sweepRes.Escalated != 0 {
+			t.Fatalf("SweepPreDeadlineRefunds expected 1 confirmed & 0 escalated, got %+v (err=%v)", sweepRes, err)
+		}
+		if env.sim.TransferCount(provider.OpRefund) != 1 {
+			t.Fatalf("sweep must not issue duplicate provider transfer: got %d", env.sim.TransferCount(provider.OpRefund))
+		}
+		refs, err = env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ord.ID)
+		if err != nil || len(refs) != 1 || refs[0].Status != payments.RefundStatusConfirmed || refs[0].ProviderRefundRef == "" {
+			t.Fatalf("expected CONFIRMED refund after pre-deadline sweep, got %+v (err=%v)", refs, err)
+		}
+	})
+
+	t.Run("crash_before_provider_commit_escalates_on_replay_expiry", func(t *testing.T) {
+		env := setupEnv(t)
+		ctx := domain.WithCorrelationID(context.Background(), "corr_partial_crash_exp")
+
+		ord, _ := createCapturedOrder(t, env, ctx, "tenant_acme", "cust_crash2", 5000, "USD", "pr_crash2", false)
+
+		env.sim.SetFaultRule(provider.OpRefund, "", provider.FaultRule{
+			Mode:              provider.FaultTimeoutBeforeCommit,
+			RemainingFailures: 1,
+		})
+		env.paymentSvc.SetSimulatePartialRefundCrashOnce(true)
+
+		if _, _, err := env.paymentSvc.CreatePartialRefund(ctx, payments.PartialRefundInput{
+			TenantID:       "tenant_acme",
+			OrderID:        ord.ID,
+			Money:          domain.Money{AmountMinor: 1400, Currency: "USD"},
+			Reason:         "crashed_before_commit",
+			IdempotencyKey: "part_crash_pending_2",
+		}); err == nil {
+			t.Fatalf("expected simulated crash error")
+		}
+
+		refs, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ord.ID)
+		if len(refs) != 1 || refs[0].Status != payments.RefundStatusPending || refs[0].SubmittedAt == nil {
+			t.Fatalf("expected PENDING with atomic submitted_at, got %+v", refs)
+		}
+		if env.sim.TransferCount(provider.OpRefund) != 0 {
+			t.Fatalf("expected 0 provider transfers before commit, got %d", env.sim.TransferCount(provider.OpRefund))
+		}
+
+		env.clock.Advance(25 * time.Hour)
+		sweepRes, err := env.paymentSvc.SweepPreDeadlineRefunds(ctx, 7*time.Minute)
+		if err != nil || sweepRes.Escalated != 1 || sweepRes.Confirmed != 0 {
+			t.Fatalf("expected 1 escalated stale PENDING refund after 25h, got %+v (err=%v)", sweepRes, err)
+		}
+		if env.sim.TransferCount(provider.OpRefund) != 0 {
+			t.Fatalf("sweep must never blindly resubmit stale PENDING refund: got %d", env.sim.TransferCount(provider.OpRefund))
+		}
+		refs, _ = env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ord.ID)
+		if len(refs) != 1 || refs[0].Status != payments.RefundStatusNeedsReconciliation {
+			t.Fatalf("expected NEEDS_RECONCILIATION after 25h sweep, got %+v", refs)
+		}
+	})
+}
+
+// Regression test for Finding #2 & Migration 003 DB CHECK constraint:
+//  1. CreatePartialRefund called directly after CancelOrder (before RefundWorker drains) is rejected
+//     with ErrInvalidTransition (409 Conflict) and 0 provider transfers.
+//  2. Replaying a pre-cancellation partial refund idempotency_key STILL returns the original refund (200 OK).
+//  3. Declined (FAILED) pre-cancellation key replay via HTTP after cancellation still returns 422.
+//  4. Migration 003 rejects blank/whitespace idempotency_key at the PostgreSQL CHECK constraint layer.
+func TestPartialRefundCancelOrderTOCTOUAndPreCancelReplay(t *testing.T) {
+	env := setupEnv(t)
+	ctx := domain.WithCorrelationID(context.Background(), "corr_partial_cancel_toctou")
+	h := map[string]string{"X-Tenant-ID": "tenant_acme", "X-Correlation-ID": "corr_partial_cancel_toctou"}
+
+	ord, pay := createCapturedOrder(t, env, ctx, "tenant_acme", "cust_toctou", 5000, "USD", "pr_toctou", false)
+
+	// 1. Issue a pre-cancellation partial refund ($10.00) while order is PAID.
+	resp, raw := env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    1000,
+		"currency":        "USD",
+		"reason":          "pre_cancel_credit",
+		"idempotency_key": "part_pre_cancel",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("pre-cancel partial refund want 201, got %d (%s)", resp.StatusCode, raw)
+	}
+	var preRef payments.Refund
+	_ = json.Unmarshal(raw, &preRef)
+
+	// Also issue a declined (FAILED) partial refund before cancellation to verify 422 replay after CANCELLED.
+	env.sim.SetFaultRule(provider.OpRefund, "", provider.FaultRule{
+		Mode:              provider.FaultDecline,
+		RemainingFailures: 1,
+	})
+	resp, _ = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    500,
+		"currency":        "USD",
+		"reason":          "pre_cancel_declined",
+		"idempotency_key": "part_pre_cancel_declined",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("pre-cancel declined refund want 422, got %d", resp.StatusCode)
+	}
+
+	// 2. Cancel the PAID order -> inserts orders.refund_instructions (do NOT run RefundWorker yet!).
+	if _, err := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{
+		TenantID: "tenant_acme", CustomerID: "cust_toctou", OrderID: ord.ID, Reason: "customer_cancelled",
+	}); err != nil {
+		t.Fatalf("cancel order: %v", err)
+	}
+
+	// 3. Direct payments.Service.CreatePartialRefund (simulating TOCTOU where HTTP saw PAID right before CancelOrder)
+	// MUST be rejected with ErrInvalidTransition and issue 0 provider transfers!
+	_, _, err := env.paymentSvc.CreatePartialRefund(ctx, payments.PartialRefundInput{
+		TenantID:       "tenant_acme",
+		OrderID:        ord.ID,
+		Money:          domain.Money{AmountMinor: 1000, Currency: "USD"},
+		Reason:         "after_cancel_direct",
+		IdempotencyKey: "part_after_cancel_direct",
+	})
+	if !errors.Is(err, domain.ErrInvalidTransition) {
+		t.Fatalf("direct CreatePartialRefund after CancelOrder expected ErrInvalidTransition, got %v", err)
+	}
+	if env.sim.TransferCount(provider.OpRefund) != 1 {
+		t.Fatalf("TOCTOU rejected refund must issue 0 extra provider transfers, got %d", env.sim.TransferCount(provider.OpRefund))
+	}
+
+	// HTTP POST with fresh key on CANCELLED order also returns 409 Conflict with 0 extra transfers.
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    1000,
+		"currency":        "USD",
+		"reason":          "after_cancel_http",
+		"idempotency_key": "part_after_cancel_http",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("HTTP new partial refund after CancelOrder want 409, got %d (%s)", resp.StatusCode, raw)
+	}
+
+	// 4. Replaying pre-cancellation partial refund key via HTTP MUST still return 200 OK with the exact original Refund!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    1000,
+		"currency":        "USD",
+		"reason":          "pre_cancel_credit",
+		"idempotency_key": "part_pre_cancel",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP replay of pre-cancel partial refund want 200, got %d (%s)", resp.StatusCode, raw)
+	}
+	var replayHTTP payments.Refund
+	_ = json.Unmarshal(raw, &replayHTTP)
+	if replayHTTP.ID != preRef.ID || replayHTTP.ProviderRefundRef != preRef.ProviderRefundRef || replayHTTP.Status != payments.RefundStatusConfirmed {
+		t.Fatalf("HTTP pre-cancel replay mismatch: got %+v want %+v", replayHTTP, preRef)
+	}
+
+	// Replaying pre-cancellation partial refund key directly via CreatePartialRefund MUST also return original Refund!
+	replayDirect, created, err := env.paymentSvc.CreatePartialRefund(ctx, payments.PartialRefundInput{
+		TenantID:       "tenant_acme",
+		OrderID:        ord.ID,
+		Money:          domain.Money{AmountMinor: 1000, Currency: "USD"},
+		Reason:         "pre_cancel_credit",
+		IdempotencyKey: "part_pre_cancel",
+	})
+	if err != nil || created || replayDirect.ID != preRef.ID {
+		t.Fatalf("direct pre-cancel replay mismatch: ref=%+v created=%v err=%v", replayDirect, created, err)
+	}
+
+	// Replaying pre-cancellation DECLINED key on CANCELLED order via HTTP MUST consistently return 422!
+	resp, raw = env.doJSON(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/refunds", h, map[string]any{
+		"amount_minor":    500,
+		"currency":        "USD",
+		"reason":          "pre_cancel_declined",
+		"idempotency_key": "part_pre_cancel_declined",
+	})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("HTTP replay of pre-cancel declined key want 422, got %d (%s)", resp.StatusCode, raw)
+	}
+	if env.sim.TransferCount(provider.OpRefund) != 1 {
+		t.Fatalf("replays after cancellation must issue 0 extra transfers, got %d", env.sim.TransferCount(provider.OpRefund))
+	}
+
+	// 5. Verify Migration 003 DB CHECK constraint rejects blank/whitespace idempotency_key.
+	_, checkErr := env.pools.Payments.Exec(ctx, `
+		INSERT INTO payments.refunds (
+			id, tenant_id, order_id, payment_id, idempotency_key, reason,
+			amount_minor, currency, status, provider_refund_key, created_at, updated_at
+		)
+		VALUES ('ref_blank_key', 'tenant_acme', $1, $2, '   ', 'test', 100, 'USD', 'PENDING', 'tenant_acme:ref:ref_blank_key', NOW(), NOW())
+	`, string(ord.ID), string(pay.ID))
+	var pgErr *pgconn.PgError
+	if !errors.As(checkErr, &pgErr) || pgErr.Code != "23514" {
+		t.Fatalf("expected PostgreSQL check_violation (23514) for whitespace idempotency_key, got %v", checkErr)
 	}
 }

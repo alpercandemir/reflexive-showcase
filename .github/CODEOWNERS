@@ -4,16 +4,27 @@
 # CI workflows, PR template, and CODEOWNERS itself
 /.github/ @alpercandemir
 
-# Protected baseline suites and shared contracts
+# Protected durable behavioral suites (contracts & critical invariants—regardless of test layer)
 /tests/protected/ @alpercandemir
 /tests/architecture/ @alpercandemir
 /contracts/ @alpercandemir
 
-# Local/CI verification scripts, DB role boundary & schema migrations, build surface, dependency lockfile, and agent router
+# Local/CI verification scripts, DB role boundary & schema migrations, build surface, dependency lockfile
 /scripts/verify* @alpercandemir
 /db/init/ @alpercandemir
 /db/migrations/ @alpercandemir
 /Makefile @alpercandemir
 /go.mod @alpercandemir
 /go.sum @alpercandemir
+
+# Agent instruction surface (Meta-change — never auto-merge)
+# Protect AGENTS.md AND every engineering doc routed from AGENTS.md; for an agent, routed docs are policy.
 /AGENTS.md @alpercandemir
+/docs/architecture.md @alpercandemir
+/docs/domain.md @alpercandemir
+/docs/conventions.md @alpercandemir
+/docs/adr/ @alpercandemir
+/docs/runbooks/ @alpercandemir
+/internal/orders/README.md @alpercandemir
+/internal/payments/README.md @alpercandemir
+/internal/provider/README.md @alpercandemir

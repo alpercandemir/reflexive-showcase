@@ -4,7 +4,9 @@ name: Protected verification gate
 # On `pull_request`, GitHub Actions executes this workflow from the PR branch, so it
 # cannot protect itself alone. Pair this workflow with:
 #   1. `.github/CODEOWNERS` owning `.github/`, `tests/protected/`, `tests/architecture/`,
-#      `contracts/`, `scripts/verify*`, `Makefile`, `go.mod`, `go.sum`, and `AGENTS.md`
+#      `contracts/`, `scripts/verify*`, `db/`, `Makefile`, `go.mod`, `go.sum`, `AGENTS.md`,
+#      and every agent-routed doc (`docs/architecture.md`, `docs/domain.md`,
+#      `docs/conventions.md`, `docs/adr/`, `docs/runbooks/`, `internal/*/README.md`)
 #   2. A GitHub branch ruleset on `main` requiring Code Owner review, dismissing stale
 #      approvals on push, requiring approval of the latest push, and requiring both
 #      `Verify PR` and `Verify against main baseline` status checks by name
@@ -21,7 +23,8 @@ permissions:
 env:
   GO_VERSION: "1.24.2"
   BASELINE_PATHS: "tests/protected tests/architecture contracts go.mod go.sum"
-  PROTECTED_PATHS: "tests/protected tests/architecture contracts db/init/00_roles.sql db/migrations .github scripts/verify.sh scripts/verify_baseline.sh Makefile go.mod go.sum AGENTS.md"
+  # Highlighted for reviewer visibility; enforcement lives in CODEOWNERS + the main branch ruleset.
+  PROTECTED_PATHS: "tests/protected tests/architecture contracts db/init db/migrations .github scripts/verify.sh scripts/verify_baseline.sh Makefile go.mod go.sum AGENTS.md docs/architecture.md docs/domain.md docs/conventions.md docs/adr docs/runbooks internal/orders/README.md internal/payments/README.md internal/provider/README.md"
 
 jobs:
   verify-pr:

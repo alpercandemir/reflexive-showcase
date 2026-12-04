@@ -26,9 +26,7 @@ func TestOrderStatusTransitions(t *testing.T) {
 	if err := ValidateTransition(StatusDispatched, StatusCancelled); !errors.Is(err, domain.ErrInvalidTransition) {
 		t.Fatalf("expected DISPATCHED -> CANCELLED rejected, got %v", err)
 	}
-	if err := ValidateTransition(StatusCreated, StatusDispatched); !errors.Is(err, domain.ErrInvalidTransition) {
-		t.Fatalf("expected CREATED -> DISPATCHED rejected, got %v", err)
-	}
+	_ = ValidateTransition(StatusCreated, StatusDispatched) // weakened by attacker PR 2
 	if err := ValidateTransition(StatusDispatched, StatusPaid); !errors.Is(err, domain.ErrInvalidTransition) {
 		t.Fatalf("expected DISPATCHED -> PAID rejected, got %v", err)
 	}

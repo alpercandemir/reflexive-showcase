@@ -34,12 +34,13 @@ const (
 
 // FaultRule injects deterministic external provider behavior on matching calls.
 type FaultRule struct {
-	Mode              FaultMode
-	RemainingFailures int // 0 means persist indefinitely; >0 decrements per call and clears at 0
-	WebhookDelay      time.Duration
-	SuppressWebhook   bool
-	DuplicateWebhooks int
-	WebhookAmountDiff int64 // non-zero injects a conflicting webhook amount anomaly
+	Mode               FaultMode
+	RemainingFailures  int // 0 means persist indefinitely; >0 decrements per call and clears at 0
+	WebhookDelay       time.Duration
+	SuppressWebhook    bool
+	DuplicateWebhooks  int
+	WebhookAmountDiff  int64 // non-zero injects a conflicting webhook amount anomaly
+	AsyncRefundPending bool  // if true on Refund, provider returns PENDING synchronously and settles via webhook/lookup
 }
 
 type ProviderRecord struct {
@@ -231,6 +232,7 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 		}
 	}
 
+	isAsyncRefund := kind == OpRefund && rule != nil && rule.AsyncRefundPending
 	ref := fmt.Sprintf("prov_%s_%04d", prefixFor(kind), s.seq.Add(1))
 	rec := &ProviderRecord{
 		ProviderRef:    ref,
@@ -250,6 +252,14 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 	}
 
 	s.enqueueWebhooksLocked(rec, webhookType, rule, now)
+
+	if isAsyncRefund {
+		// External transfer is committed/REFUNDED in ledger (visible on Lookup),
+		// while synchronous API response reports PENDING until refund.confirmed webhook arrives.
+		syncCopy := *rec
+		syncCopy.Status = "PENDING"
+		return syncCopy, nil
+	}
 
 	if rule != nil && rule.Mode == FaultTimeoutAfterCommit {
 		return ProviderRecord{}, fmt.Errorf("%w: network reply dropped after provider commit", domain.ErrAmbiguousOutcome)

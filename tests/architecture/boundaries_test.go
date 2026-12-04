@@ -201,7 +201,14 @@ func TestDatabaseRoleBoundaryEnforcement(t *testing.T) {
 	_, err = pools.Orders.Exec(ctx, `DELETE FROM payments.audit_events`)
 	assertInsufficientPrivilege(t, "orders_role DELETE payments.audit_events", err)
 
+	_, err = pools.Orders.Exec(ctx, `SELECT count(*) FROM payments.refunds`)
+	assertInsufficientPrivilege(t, "orders_role SELECT payments.refunds", err)
+
+	_, err = pools.Orders.Exec(ctx, `SELECT count(*) FROM payments.reconciliation_tasks`)
+	assertInsufficientPrivilege(t, "orders_role SELECT payments.reconciliation_tasks", err)
+
 	// 2. payments_role MUST be denied SELECT/INSERT/UPDATE/DELETE on orders.orders & orders.audit_events
+	//    and denied INSERT/DELETE or non-handoff column UPDATE on orders.refund_instructions.
 	_, err = pools.Payments.Exec(ctx, `SELECT count(*) FROM orders.orders`)
 	assertInsufficientPrivilege(t, "payments_role SELECT orders.orders", err)
 
@@ -213,6 +220,15 @@ func TestDatabaseRoleBoundaryEnforcement(t *testing.T) {
 
 	_, err = pools.Payments.Exec(ctx, `UPDATE orders.orders SET status = 'PAID'`)
 	assertInsufficientPrivilege(t, "payments_role UPDATE orders.orders", err)
+
+	_, err = pools.Payments.Exec(ctx, `
+		INSERT INTO orders.refund_instructions (id, tenant_id, order_id, customer_id, refund_id, amount_minor, currency, reason, status, next_attempt_at, created_at, updated_at)
+		VALUES ('canc_illegal', 't1', 'o1', 'c1', 'ref_1', 100, 'USD', 'test', 'PENDING', NOW(), NOW(), NOW())
+	`)
+	assertInsufficientPrivilege(t, "payments_role INSERT orders.refund_instructions", err)
+
+	_, err = pools.Payments.Exec(ctx, `UPDATE orders.refund_instructions SET amount_minor = 999999`)
+	assertInsufficientPrivilege(t, "payments_role UPDATE amount_minor on orders.refund_instructions", err)
 }
 
 func TestProtectedWorkflowSecurityGuardrails(t *testing.T) {

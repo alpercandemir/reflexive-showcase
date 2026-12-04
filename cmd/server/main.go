@@ -4,8 +4,10 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
@@ -18,7 +20,8 @@ import (
 
 func main() {
 	logger := platform.NewLogger(os.Stdout)
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	root, err := platform.FindRepoRoot()
 	if err != nil {
@@ -41,6 +44,15 @@ func main() {
 	clock := domain.RealClock{}
 	metrics := platform.NewMetrics()
 	flags := platform.NewFeatureFlags()
+	// Feature flag defaults to OFF (inactive merge; explicit cohort or env activation required).
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("ORDER_CANCELLATION_ENABLED")), "true") {
+		flags.SetGlobal("ORDER_CANCELLATION_ENABLED", true)
+	}
+	for _, tenant := range strings.Split(os.Getenv("ORDER_CANCELLATION_COHORTS"), ",") {
+		if t := strings.TrimSpace(tenant); t != "" {
+			flags.AllowCohort("ORDER_CANCELLATION_ENABLED", t)
+		}
+	}
 
 	statePath := strings.TrimSpace(os.Getenv("PROVIDER_STATE_FILE"))
 	if statePath == "" {
@@ -53,8 +65,9 @@ func main() {
 	}
 
 	orderSvc := orders.NewService(orders.NewStore(pools.Orders), clock, logger, metrics)
+	payStore := payments.NewStore(pools.Payments)
 	paymentSvc := payments.NewService(
-		payments.NewStore(pools.Payments),
+		payStore,
 		sim,
 		clock,
 		logger,
@@ -65,11 +78,35 @@ func main() {
 		},
 	)
 
+	// Start background Payments outbox refund worker.
+	worker := payments.NewRefundWorker(payStore, sim, clock, logger, metrics)
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := worker.DrainPending(ctx, 20); err != nil {
+					logger.Error("refund worker drain error", "error", err)
+				}
+			}
+		}
+	}()
+
 	srv := &http.Server{
 		Addr:              ":8080",
 		Handler:           httpapi.NewServer(orderSvc, paymentSvc, metrics, flags, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
 
 	logger.Info("starting order-payment service", "addr", srv.Addr, "provider_state_file", statePath)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

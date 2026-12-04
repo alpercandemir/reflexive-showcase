@@ -22,7 +22,7 @@ flowchart LR
 | Domain primitives | `internal/domain/` | None (pure types) | Any other `internal/*`, `pgx`, `net/http` |
 | Platform | `internal/platform/` | Pool bootstrap, migrations, flags, metrics, logs | `internal/orders`, `internal/payments`, `internal/provider`, `internal/httpapi` |
 | Orders | `internal/orders/` | `orders_role` -> `orders.*` only | `internal/payments`, `internal/provider`, `internal/httpapi` |
-| Payments | `internal/payments/` | `payments_role` -> `payments.*` only | `internal/orders`, `internal/httpapi` |
+| Payments | `internal/payments/` | `payments_role` -> `payments.*` + narrow handoff read/status update on `orders.refund_instructions` (DENIED on `orders.orders`) | `internal/orders`, `internal/httpapi` |
 | Provider Simulator | `internal/provider/` | In-memory deterministic state | `internal/orders`, `internal/payments`, `internal/httpapi`, `pgx` |
 | HTTP Transport | `internal/httpapi/` | None directly (calls services) | `pgx` |
 

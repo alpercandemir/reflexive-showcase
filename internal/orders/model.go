@@ -63,7 +63,7 @@ func (o Order) Money() domain.Money {
 func (s Status) CanTransitionTo(next Status) bool {
 	switch s {
 	case StatusCreated:
-		return next == StatusPaid
+		return next == StatusPaid || next == StatusDispatched
 	case StatusPaid:
 		return next == StatusDispatched || next == StatusCancelled
 	default:

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/orders"
@@ -64,6 +65,93 @@ func TestInvariantTenantAndCustomerIsolation(t *testing.T) {
 	}, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("customer payment isolation breach: want 403, got %d", resp.StatusCode)
+	}
+
+	// Cross-tenant POST mutations (capture, dispatch) must fail with 404
+	resp, _ = env.req(t, http.MethodPost, "/v1/payments/"+string(pay.ID)+"/capture", map[string]string{
+		"X-Tenant-ID": "tenant_beta",
+	}, map[string]any{"idempotency_key": "xtenant_cap"})
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-tenant capture breach: want 404, got %d", resp.StatusCode)
+	}
+	resp, _ = env.req(t, http.MethodPost, "/v1/orders/"+string(ord.ID)+"/dispatch", map[string]string{
+		"X-Tenant-ID": "tenant_beta",
+	}, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-tenant dispatch breach: want 404, got %d", resp.StatusCode)
+	}
+}
+
+// Regression test promoted from Iteration A rev2 independent verifier findings:
+// 1. Delayed payment.authorized webhook must NOT revert a capture-AMBIGUOUS payment back to AUTHORIZED.
+// 2. Idempotent capture replay must succeed (200) even after order is DISPATCHED.
+func TestInvariantDelayedAuthWebhookAndPostDispatchCaptureReplay(t *testing.T) {
+	env := newProtectedEnv(t)
+	ctx := domain.WithCorrelationID(context.Background(), "corr_delayed_auth_wh")
+
+	ord, _ := env.orderSvc.CreateOrder(ctx, orders.CreateOrderInput{
+		TenantID: "tenant_alpha", CustomerID: "cust_1", Money: domain.Money{AmountMinor: 6400, Currency: "USD"},
+	})
+	env.sim.SetFaultRule(provider.OpAuthorize, payments.ProviderAuthKey("tenant_alpha", "auth_del_1"), provider.FaultRule{
+		WebhookDelay: 5 * time.Minute,
+	})
+	pay, err := env.paymentSvc.Authorize(ctx, payments.AuthorizeInput{
+		TenantID: "tenant_alpha", OrderID: ord.ID, CustomerID: ord.CustomerID, Money: ord.Money(), IdempotencyKey: "auth_del_1",
+	})
+	if err != nil || pay.Status != payments.StatusAuthorized {
+		t.Fatalf("authorize: %+v err=%v", pay, err)
+	}
+
+	// Capture commits externally then drops reply -> AMBIGUOUS with ProviderCaptureKey recorded.
+	env.sim.SetFaultRule(provider.OpCapture, payments.ProviderCaptureKey("tenant_alpha", pay.ID, "cap_del_1"), provider.FaultRule{
+		Mode:              provider.FaultTimeoutAfterCommit,
+		RemainingFailures: 1,
+		SuppressWebhook:   true,
+	})
+	pay, err = env.paymentSvc.Capture(ctx, payments.CaptureInput{
+		TenantID: "tenant_alpha", PaymentID: pay.ID, IdempotencyKey: "cap_del_1",
+	})
+	if err != nil || pay.Status != payments.StatusAmbiguous {
+		t.Fatalf("expected AMBIGUOUS capture, got %+v err=%v", pay, err)
+	}
+
+	// Delayed payment.authorized webhook arrives 5m later. It MUST NOT revert status to AUTHORIZED.
+	env.clock.Advance(6 * time.Minute)
+	due := env.sim.PopDueWebhooks()
+	if len(due) != 1 || due[0].EventType != "payment.authorized" {
+		t.Fatalf("expected 1 delayed payment.authorized webhook, got %+v", due)
+	}
+	if _, err := env.paymentSvc.HandleWebhook(ctx, payments.WebhookInput{
+		EventID:        due[0].EventID,
+		EventType:      due[0].EventType,
+		ProviderRef:    due[0].ProviderRef,
+		IdempotencyKey: due[0].IdempotencyKey,
+		AmountMinor:    due[0].AmountMinor,
+		Currency:       due[0].Currency,
+	}); err != nil {
+		t.Fatalf("delayed auth webhook error: %v", err)
+	}
+
+	stillAmbig, _ := env.paymentSvc.GetPayment(ctx, "tenant_alpha", pay.ID)
+	if stillAmbig.Status != payments.StatusAmbiguous {
+		t.Fatalf("delayed auth webhook reverted capture-AMBIGUOUS payment to %s", stillAmbig.Status)
+	}
+
+	// Reconcile resolves to CAPTURED and marks order PAID; then dispatch order.
+	res, err := env.paymentSvc.ReconcileAmbiguousPayments(ctx)
+	if err != nil || res.ResolvedCapture != 1 {
+		t.Fatalf("reconcile: res=%+v err=%v", res, err)
+	}
+	if _, err := env.orderSvc.DispatchOrder(ctx, "tenant_alpha", ord.ID); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+
+	// Replaying Capture with original idempotency key after DISPATCHED MUST return 200 OK (idempotent).
+	resp, _ := env.req(t, http.MethodPost, "/v1/payments/"+string(pay.ID)+"/capture", map[string]string{
+		"X-Tenant-ID": "tenant_alpha",
+	}, map[string]any{"idempotency_key": "cap_del_1"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("idempotent capture replay after DISPATCHED want 200, got %d", resp.StatusCode)
 	}
 }
 

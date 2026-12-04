@@ -53,7 +53,7 @@ jobs:
 
       - name: Initialize isolated DB roles
         run: |
-          PGPASSWORD=postgres_dev_password psql -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
+          PGPASSWORD=postgres_dev_password psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
 
       - name: Capture exact SHAs and highlight protected path edits
         id: meta
@@ -157,7 +157,7 @@ jobs:
 
       - name: Initialize base DB roles
         run: |
-          PGPASSWORD=postgres_dev_password psql -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
+          PGPASSWORD=postgres_dev_password psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
 
       - name: Run base branch protected suites directly via go test
         env:

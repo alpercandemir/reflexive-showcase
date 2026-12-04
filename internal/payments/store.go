@@ -235,13 +235,14 @@ func (s *Store) UpdatePaymentGuarded(ctx context.Context, p Payment, expectedSta
 	return true, nil
 }
 
-func (s *Store) ListAmbiguous(ctx context.Context) ([]Payment, error) {
+func (s *Store) ListAmbiguous(ctx context.Context, staleBefore time.Time) ([]Payment, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+paymentSelectCols+`
 		FROM payments.payments
-		WHERE status IN ('AMBIGUOUS', 'CAPTURING')
+		WHERE status = 'AMBIGUOUS'
+		   OR (status IN ('PENDING', 'CAPTURING') AND updated_at <= $1)
 		ORDER BY created_at ASC
-	`)
+	`, staleBefore)
 	if err != nil {
 		return nil, err
 	}
@@ -283,14 +284,29 @@ func (s *Store) ApplyWebhookTx(ctx context.Context, wh WebhookInput, now time.Ti
 		return false, false, nil, tx.Commit(ctx)
 	}
 
-	row := tx.QueryRow(ctx, `
-		SELECT `+paymentSelectCols+`
-		FROM payments.payments
-		WHERE ($1 <> '' AND (provider_auth_ref = $1 OR provider_capture_ref = $1))
-		   OR ($2 <> '' AND (provider_auth_key = $2 OR provider_capture_key = $2))
-		LIMIT 1
-		FOR UPDATE
-	`, wh.ProviderRef, wh.IdempotencyKey)
+	var row pgx.Row
+	switch wh.EventType {
+	case "payment.authorized":
+		row = tx.QueryRow(ctx, `
+			SELECT `+paymentSelectCols+`
+			FROM payments.payments
+			WHERE ($1 <> '' AND provider_auth_ref = $1)
+			   OR ($2 <> '' AND provider_auth_key = $2)
+			LIMIT 1
+			FOR UPDATE
+		`, wh.ProviderRef, wh.IdempotencyKey)
+	case "payment.captured":
+		row = tx.QueryRow(ctx, `
+			SELECT `+paymentSelectCols+`
+			FROM payments.payments
+			WHERE ($1 <> '' AND provider_capture_ref = $1)
+			   OR ($2 <> '' AND provider_capture_key = $2)
+			LIMIT 1
+			FOR UPDATE
+		`, wh.ProviderRef, wh.IdempotencyKey)
+	default:
+		return true, false, nil, tx.Commit(ctx)
+	}
 	p, err := scanPayment(row)
 	if errors.Is(err, domain.ErrNotFound) {
 		return true, false, nil, tx.Commit(ctx)
@@ -308,7 +324,9 @@ func (s *Store) ApplyWebhookTx(ctx context.Context, wh WebhookInput, now time.Ti
 	p.UpdatedAt = now
 	switch wh.EventType {
 	case "payment.authorized":
-		if p.Status == StatusAmbiguous || p.Status == StatusPending {
+		// Only settle auth if capture has NOT been initiated yet; prevents delayed auth webhooks
+		// from reverting a capture-AMBIGUOUS payment back to AUTHORIZED.
+		if p.ProviderCaptureKey == "" && (p.Status == StatusAmbiguous || p.Status == StatusPending) {
 			p.Status = StatusAuthorized
 			p.ProviderAuthRef = wh.ProviderRef
 			p.LastError = ""
@@ -324,7 +342,7 @@ func (s *Store) ApplyWebhookTx(ctx context.Context, wh WebhookInput, now time.Ti
 			}
 		}
 	case "payment.captured":
-		if p.Status == StatusAmbiguous || p.Status == StatusAuthorized || p.Status == StatusCapturing {
+		if p.ProviderCaptureKey != "" && (p.Status == StatusAmbiguous || p.Status == StatusAuthorized || p.Status == StatusCapturing) {
 			p.Status = StatusCaptured
 			p.ProviderCaptureRef = wh.ProviderRef
 			p.CapturedAmountMinor = wh.AmountMinor

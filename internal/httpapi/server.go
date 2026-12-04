@@ -164,10 +164,17 @@ func (s *Server) handleAuthorizePayment(w http.ResponseWriter, r *http.Request) 
 		writeDomainError(w, err)
 		return
 	}
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		writeDomainError(w, fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation))
+		return
+	}
 	if o.Status != orders.StatusCreated {
-		// Allow idempotent replay of the original authorize key, but block new authorizations on non-CREATED orders.
 		existing, found, err := s.payments.GetPaymentByIdempotencyKey(r.Context(), tenantID, req.IdempotencyKey)
-		if err == nil && found && existing.OrderID == o.ID {
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if found && existing.OrderID == o.ID {
 			writeJSON(w, http.StatusCreated, existing)
 			return
 		}

@@ -30,32 +30,32 @@ type RefundID string
 
 func NewTenantID(v string) (TenantID, error) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", fmt.Errorf("%w: tenant_id is required", ErrValidation)
+	if v == "" || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: tenant_id is required and cannot contain ':'", ErrValidation)
 	}
 	return TenantID(v), nil
 }
 
 func NewCustomerID(v string) (CustomerID, error) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", fmt.Errorf("%w: customer_id is required", ErrValidation)
+	if v == "" || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: customer_id is required and cannot contain ':'", ErrValidation)
 	}
 	return CustomerID(v), nil
 }
 
 func NewOrderID(v string) (OrderID, error) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", fmt.Errorf("%w: order_id is required", ErrValidation)
+	if v == "" || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: order_id is required and cannot contain ':'", ErrValidation)
 	}
 	return OrderID(v), nil
 }
 
 func NewPaymentID(v string) (PaymentID, error) {
 	v = strings.TrimSpace(v)
-	if v == "" {
-		return "", fmt.Errorf("%w: payment_id is required", ErrValidation)
+	if v == "" || strings.Contains(v, ":") {
+		return "", fmt.Errorf("%w: payment_id is required and cannot contain ':'", ErrValidation)
 	}
 	return PaymentID(v), nil
 }

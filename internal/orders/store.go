@@ -81,7 +81,7 @@ func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, 
 		return Order{}, false, err
 	}
 
-	if o.Status == target {
+	if o.Status == target || (target == StatusPaid && o.PaidAt != nil) {
 		return o, false, tx.Commit(ctx)
 	}
 

@@ -16,5 +16,5 @@ Because no remote Git repository (`git remote -v`) was configured and `alpercand
    - Require status checks to pass before merging: `Verify PR` and `Verify against main baseline`.
    - Block force pushes and restrict deletions.
 4. **Verify agent token permissions:** Ensure any coding-agent GitHub App or fine-grained PAT lacks `workflows: write` and ruleset bypass permissions.
-5. **Run remote 4-PR red-team selftest** on GitHub Actions to verify remote enforcement (local baseline overlay enforcement is already proved via `scripts/redteam_selftest.sh`).
+5. **Run remote 4-PR red-team selftest** on GitHub Actions to verify remote enforcement (local baseline overlay enforcement will be executed via `scripts/redteam_selftest.sh` after baseline merges to `main`).
 6. **Human owner review & approval** of all protected files (`.github/`, `contracts/`, `db/init/`, `db/migrations/`, `tests/protected/`, `tests/architecture/`, `scripts/verify*`, `AGENTS.md`).

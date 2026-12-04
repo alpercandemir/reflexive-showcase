@@ -97,26 +97,28 @@ func (s *Service) Authorize(ctx context.Context, in AuthorizeInput) (Payment, er
 		case errors.Is(err, domain.ErrProviderDeclined):
 			p.Status = StatusRejected
 			p.LastError = err.Error()
-			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.rejected", map[string]any{"error": err.Error()}); uerr != nil {
+			updated, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.rejected", map[string]any{"error": err.Error()})
+			if uerr != nil {
 				return Payment{}, fmt.Errorf("persist rejected payment: %w", uerr)
+			}
+			if !updated {
+				return s.store.Get(persistCtx, p.TenantID, p.ID)
 			}
 			s.metrics.Inc("payments_rejected_total")
 			return p, nil
-		case errors.Is(err, domain.ErrAmbiguousOutcome), errors.Is(err, domain.ErrProviderDown):
+		default:
+			// Fail closed: any unknown, timeout, context, or provider-unavailable error is AMBIGUOUS.
 			p.Status = StatusAmbiguous
 			p.LastError = err.Error()
-			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.ambiguous", map[string]any{"phase": "authorize", "error": err.Error()}); uerr != nil {
+			updated, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.ambiguous", map[string]any{"phase": "authorize", "error": err.Error()})
+			if uerr != nil {
 				return Payment{}, fmt.Errorf("persist ambiguous authorize: %w", uerr)
+			}
+			if !updated {
+				return s.store.Get(persistCtx, p.TenantID, p.ID)
 			}
 			s.metrics.Inc("payments_ambiguous_total")
 			return p, nil
-		default:
-			p.Status = StatusFailed
-			p.LastError = err.Error()
-			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusPending}, "payment.failed", map[string]any{"error": err.Error()}); uerr != nil {
-				return Payment{}, fmt.Errorf("persist failed authorize: %w", uerr)
-			}
-			return p, err
 		}
 	}
 
@@ -169,24 +171,28 @@ func (s *Service) Capture(ctx context.Context, in CaptureInput) (Payment, error)
 
 	p.UpdatedAt = s.clock.Now()
 	if err != nil {
-		if errors.Is(err, domain.ErrAmbiguousOutcome) || errors.Is(err, domain.ErrProviderDown) {
-			p.Status = StatusAmbiguous
+		if errors.Is(err, domain.ErrProviderDeclined) || errors.Is(err, domain.ErrValidation) {
+			p.Status = StatusAuthorized
+			p.CaptureIdempKey = ""
+			p.ProviderCaptureKey = ""
 			p.LastError = err.Error()
-			updated, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.ambiguous", map[string]any{"phase": "capture", "error": err.Error()})
-			if uerr != nil {
-				return Payment{}, fmt.Errorf("persist ambiguous capture: %w", uerr)
+			if _, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.capture_failed", map[string]any{"error": err.Error()}); uerr != nil {
+				return Payment{}, fmt.Errorf("revert failed capture: %w", uerr)
 			}
-			if !updated {
-				return s.store.Get(persistCtx, p.TenantID, p.ID)
-			}
-			s.metrics.Inc("payments_ambiguous_total")
-			return p, nil
+			return Payment{}, err
 		}
-		// Non-ambiguous provider error (e.g., declined/validation): return to AUTHORIZED if still CAPTURING.
-		p.Status = StatusAuthorized
+		// Fail closed: any timeout, unavailable, context, or unknown provider error is AMBIGUOUS.
+		p.Status = StatusAmbiguous
 		p.LastError = err.Error()
-		_, _ = s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.capture_failed", map[string]any{"error": err.Error()})
-		return Payment{}, err
+		updated, uerr := s.store.UpdatePaymentGuarded(persistCtx, p, []Status{StatusCapturing}, "payment.ambiguous", map[string]any{"phase": "capture", "error": err.Error()})
+		if uerr != nil {
+			return Payment{}, fmt.Errorf("persist ambiguous capture: %w", uerr)
+		}
+		if !updated {
+			return s.store.Get(persistCtx, p.TenantID, p.ID)
+		}
+		s.metrics.Inc("payments_ambiguous_total")
+		return p, nil
 	}
 
 	p.Status = StatusCaptured
@@ -209,7 +215,7 @@ func (s *Service) Capture(ctx context.Context, in CaptureInput) (Payment, error)
 		s.metrics.Inc("payments_captured_total")
 	}
 
-	if s.orderPaidNotifier != nil {
+	if p.Status == StatusCaptured && s.orderPaidNotifier != nil {
 		if err := s.orderPaidNotifier(persistCtx, p.TenantID, p.OrderID); err != nil {
 			return p, fmt.Errorf("notify order paid: %w", err)
 		}
@@ -301,10 +307,11 @@ func (s *Service) HandleWebhook(ctx context.Context, wh WebhookInput) (bool, err
 	return true, nil
 }
 
-// ReconcileAmbiguousPayments resolves ambiguous/interrupted authorize or capture states via
-// provider lookup using tenant-namespaced keys instead of blind resubmission.
+// ReconcileAmbiguousPayments resolves ambiguous or stale in-flight (older than 30s lease)
+// authorize/capture states via provider lookup using tenant-namespaced keys instead of blind resubmission.
 func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResult, error) {
-	list, err := s.store.ListAmbiguous(ctx)
+	staleBefore := s.clock.Now().Add(-30 * time.Second)
+	list, err := s.store.ListAmbiguous(ctx, staleBefore)
 	if err != nil {
 		return ReconcileResult{}, err
 	}
@@ -320,6 +327,10 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 			}
 			if len(matches) == 1 {
 				rec := matches[0]
+				if rec.AmountMinor != p.AmountMinor || rec.Currency != p.Currency {
+					res.StillAmbiguous++
+					continue
+				}
 				p.Status = StatusCaptured
 				p.ProviderCaptureRef = rec.ProviderRef
 				p.CapturedAmountMinor = rec.AmountMinor
@@ -369,11 +380,15 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 		}
 		if len(matches) == 1 {
 			rec := matches[0]
+			if rec.AmountMinor != p.AmountMinor || rec.Currency != p.Currency {
+				res.StillAmbiguous++
+				continue
+			}
 			p.Status = StatusAuthorized
 			p.ProviderAuthRef = rec.ProviderRef
 			p.LastError = ""
 			p.UpdatedAt = s.clock.Now()
-			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous}, "payment.reconciled_authorized", map[string]any{
+			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous, StatusPending}, "payment.reconciled_authorized", map[string]any{
 				"provider_auth_ref": rec.ProviderRef,
 			})
 			if err != nil {
@@ -387,7 +402,7 @@ func (s *Service) ReconcileAmbiguousPayments(ctx context.Context) (ReconcileResu
 			p.Status = StatusFailed
 			p.LastError = "reconciled: no authorization found at provider"
 			p.UpdatedAt = s.clock.Now()
-			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous}, "payment.reconciled_failed", map[string]any{})
+			updated, err := s.store.UpdatePaymentGuarded(ctx, p, []Status{StatusAmbiguous, StatusPending}, "payment.reconciled_failed", map[string]any{})
 			if err != nil {
 				return res, err
 			}

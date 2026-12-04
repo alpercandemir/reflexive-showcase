@@ -21,3 +21,21 @@ func TestOrderStatusTransitions(t *testing.T) {
 		t.Fatalf("expected DISPATCHED -> PAID rejected, got %v", err)
 	}
 }
+
+func TestListFilterValidation(t *testing.T) {
+	if _, err := NewListFilter(""); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected empty tenant_id rejected, got %v", err)
+	}
+	f, err := NewListFilter("tenant_1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	f.Limit = 0
+	if err := f.Validate(); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected limit=0 rejected, got %v", err)
+	}
+	f.Limit = 101
+	if err := f.Validate(); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected limit=101 rejected, got %v", err)
+	}
+}

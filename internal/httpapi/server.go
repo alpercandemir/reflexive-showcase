@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/orders"
@@ -54,7 +56,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 	s.mux.HandleFunc("POST /v1/orders", s.handleCreateOrder)
+	s.mux.HandleFunc("GET /v1/orders", s.handleListOrders)
 	s.mux.HandleFunc("GET /v1/orders/{id}", s.handleGetOrder)
+	s.mux.HandleFunc("GET /v1/orders/{id}/status", s.handleGetOrderStatus)
 	s.mux.HandleFunc("POST /v1/orders/{id}/dispatch", s.handleDispatchOrder)
 	s.mux.HandleFunc("POST /v1/orders/{id}/payments/authorize", s.handleAuthorizePayment)
 	s.mux.HandleFunc("POST /v1/payments/{id}/capture", s.handleCapturePayment)
@@ -126,6 +130,117 @@ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, o)
+}
+
+func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	filter, err := orders.NewListFilter(tenantID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	q := r.URL.Query()
+	queryCust := strings.TrimSpace(q.Get("customer_id"))
+	headerCust := strings.TrimSpace(r.Header.Get("X-Customer-ID"))
+	if headerCust != "" {
+		cid, err := domain.NewCustomerID(headerCust)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if queryCust != "" && queryCust != string(cid) {
+			writeDomainError(w, fmt.Errorf("%w: customer_id query conflicts with authenticated X-Customer-ID", domain.ErrForbidden))
+			return
+		}
+		filter.CustomerID = &cid
+	} else if queryCust != "" {
+		cid, err := domain.NewCustomerID(queryCust)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		filter.CustomerID = &cid
+	}
+
+	if rawStatus := strings.TrimSpace(q.Get("status")); rawStatus != "" {
+		st, err := orders.ParseStatus(strings.ToUpper(rawStatus))
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		filter.Status = &st
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		ts, err := time.Parse(time.RFC3339, rawFrom)
+		if err != nil {
+			writeDomainError(w, fmt.Errorf("%w: invalid 'from' RFC3339 timestamp", domain.ErrValidation))
+			return
+		}
+		filter.From = &ts
+	}
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		ts, err := time.Parse(time.RFC3339, rawTo)
+		if err != nil {
+			writeDomainError(w, fmt.Errorf("%w: invalid 'to' RFC3339 timestamp", domain.ErrValidation))
+			return
+		}
+		filter.To = &ts
+	}
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		lim, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			writeDomainError(w, fmt.Errorf("%w: invalid integer limit", domain.ErrValidation))
+			return
+		}
+		filter.Limit = lim
+	}
+
+	list, err := s.orders.ListOrders(r.Context(), filter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"orders": list,
+		"count":  len(list),
+	})
+}
+
+func (s *Server) handleGetOrderStatus(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	orderID := domain.OrderID(r.PathValue("id"))
+	var o orders.Order
+	if cust := strings.TrimSpace(r.Header.Get("X-Customer-ID")); cust != "" {
+		o, err = s.orders.GetOrderForCustomer(r.Context(), tenantID, domain.CustomerID(cust), orderID)
+	} else {
+		o, err = s.orders.GetOrder(r.Context(), tenantID, orderID)
+	}
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	var paySummary *payments.Payment
+	p, perr := s.payments.GetPaymentByOrderID(r.Context(), tenantID, o.ID)
+	if perr == nil {
+		paySummary = &p
+	} else if !errors.Is(perr, domain.ErrNotFound) {
+		writeDomainError(w, perr)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"order":   o,
+		"payment": paySummary,
+	})
 }
 
 func (s *Server) handleDispatchOrder(w http.ResponseWriter, r *http.Request) {
@@ -287,6 +402,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, domain.ErrInvalidTransition), errors.Is(err, domain.ErrConflict):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, domain.ErrProviderDeclined):
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}

@@ -1,0 +1,181 @@
+name: Protected verification gate
+
+# Defense in depth:
+# On `pull_request`, GitHub Actions executes this workflow from the PR branch, so it
+# cannot protect itself alone. Pair this workflow with:
+#   1. `.github/CODEOWNERS` owning `.github/`, `tests/protected/`, `tests/architecture/`,
+#      `contracts/`, `scripts/verify*`, `Makefile`, `go.mod`, `go.sum`, and `AGENTS.md`
+#   2. A GitHub branch ruleset on `main` requiring Code Owner review, dismissing stale
+#      approvals on push, requiring approval of the latest push, and requiring both
+#      `Verify PR` and `Verify against main baseline` status checks by name
+#   3. Agent tokens without `workflows: write` or ruleset bypass permissions
+# Never run untrusted PR code inside `pull_request_target` with secrets.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.24.2"
+  BASELINE_PATHS: "tests/protected tests/architecture contracts go.mod go.sum"
+  PROTECTED_PATHS: "tests/protected tests/architecture contracts db/init/00_roles.sql db/migrations .github scripts/verify.sh scripts/verify_baseline.sh Makefile go.mod go.sum AGENTS.md"
+
+jobs:
+  verify-pr:
+    name: Verify PR
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_dev_password
+          POSTGRES_DB: reflexive_showcase
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d reflexive_showcase"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Initialize isolated DB roles
+        run: |
+          PGPASSWORD=postgres_dev_password psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
+
+      - name: Capture exact SHAs and highlight protected path edits
+        id: meta
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/${{ github.base_ref }}"
+          PR_HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          BASE_SHA="$(git rev-parse "${BASE_REF}")"
+          TESTED_SHA="$(git rev-parse HEAD)"
+
+          echo "pr_head_sha=${PR_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "tested_sha=${TESTED_SHA}" >> "$GITHUB_OUTPUT"
+
+          CHANGED="$(git diff --name-only "${BASE_REF}...HEAD" -- ${PROTECTED_PATHS})"
+          if [ -n "${CHANGED}" ]; then
+            echo "touched_protected=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Protected paths modified (CODEOWNERS review required)"
+              echo ""
+              echo '```text'
+              echo "${CHANGED}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "touched_protected=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run full verification suite on PR merge tree
+        env:
+          DATABASE_HOST: "127.0.0.1"
+          DATABASE_PORT: "5432"
+        run: ./scripts/verify.sh
+
+      - name: Write SHA-bound verification summary
+        if: always()
+        run: |
+          {
+            echo "### PR Verification Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| PR Head SHA | \`${{ steps.meta.outputs.pr_head_sha }}\` |"
+            echo "| Base Branch SHA (\`${{ github.base_ref }}\`) | \`${{ steps.meta.outputs.base_sha }}\` |"
+            echo "| Actual Tested Tree SHA (merge preview) | \`${{ steps.meta.outputs.tested_sha }}\` |"
+            echo "| Protected paths modified | \`${{ steps.meta.outputs.touched_protected }}\` |"
+            echo "| Job status | \`${{ job.status }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-main-baseline:
+    name: Verify against main baseline
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_dev_password
+          POSTGRES_DB: reflexive_showcase
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d reflexive_showcase"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Capture exact SHAs before overlay
+        id: meta
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/${{ github.base_ref }}"
+          echo "pr_head_sha=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$(git rev-parse "${BASE_REF}")" >> "$GITHUB_OUTPUT"
+          echo "tested_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Unconditionally overlay untouched protected baseline from base branch
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/${{ github.base_ref }}"
+          for path in ${BASELINE_PATHS}; do
+            if git cat-file -e "${BASE_REF}:${path}" 2>/dev/null; then
+              rm -rf -- "${path}"
+              git checkout "${BASE_REF}" -- "${path}"
+            fi
+          done
+          # Restore base DB role init script so role boundaries cannot be loosened by PR
+          if git cat-file -e "${BASE_REF}:db/init/00_roles.sql" 2>/dev/null; then
+            rm -f -- db/init/00_roles.sql
+            git checkout "${BASE_REF}" -- db/init/00_roles.sql
+          fi
+
+      - name: Initialize base DB roles
+        run: |
+          PGPASSWORD=postgres_dev_password psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d reflexive_showcase -f db/init/00_roles.sql
+
+      - name: Run base branch protected suites directly via go test
+        env:
+          DATABASE_HOST: "127.0.0.1"
+          DATABASE_PORT: "5432"
+        run: go test -race -count=1 ./tests/architecture/... ./tests/protected/...
+
+      - name: Write baseline verification summary
+        if: always()
+        run: |
+          {
+            echo "### Main Baseline Verification Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| PR Head SHA | \`${{ steps.meta.outputs.pr_head_sha }}\` |"
+            echo "| Base Branch SHA (\`${{ github.base_ref }}\`) | \`${{ steps.meta.outputs.base_sha }}\` |"
+            echo "| Tested Merge Tree SHA (before overlay) | \`${{ steps.meta.outputs.tested_sha }}\` |"
+            echo "| Overlaid Paths (from \`${{ github.base_ref }}\`) | \`${{ env.BASELINE_PATHS }} db/init/00_roles.sql\` |"
+            echo "| Job status | \`${{ job.status }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

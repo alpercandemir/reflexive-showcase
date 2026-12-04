@@ -1,0 +1,48 @@
+SHELL := /bin/bash
+DATABASE_HOST ?= 127.0.0.1
+DATABASE_PORT ?= 5439
+export DATABASE_HOST
+export DATABASE_PORT
+
+.PHONY: bootstrap up down reset dev build lint test verify verify-baseline reconcile demo
+
+bootstrap:
+	@go mod download
+	@$(MAKE) up
+
+up:
+	@docker compose up -d --wait
+	@echo "PostgreSQL 17 ready at $(DATABASE_HOST):$(DATABASE_PORT)"
+
+down:
+	@docker compose down -v
+
+reset:
+	@docker compose down -v
+	@docker compose up -d --wait
+	@echo "Disposable PostgreSQL state wiped and recreated."
+
+build:
+	@go build ./...
+
+lint:
+	@test -z "$$(gofmt -l cmd internal tests)" || (echo "gofmt check failed:"; gofmt -l cmd internal tests; exit 1)
+	@go vet ./...
+
+test:
+	@go test -race -count=1 ./internal/... ./tests/integration/...
+
+verify:
+	@./scripts/verify.sh
+
+verify-baseline:
+	@./scripts/verify_baseline.sh
+
+dev: up
+	@go run ./cmd/server
+
+reconcile:
+	@go run ./cmd/reconcile
+
+demo: up
+	@go test -v -count=1 ./tests/integration/... -run TestBaselineLifecycleAndReconciliation

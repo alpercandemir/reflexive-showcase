@@ -1,0 +1,8 @@
+bin/
+*.exe
+*.out
+*.test
+.DS_Store
+.env
+.worktrees/
+tmp/

@@ -59,6 +59,61 @@ func (s *Store) Get(ctx context.Context, tenantID domain.TenantID, id domain.Ord
 	return scanOrder(row)
 }
 
+func (s *Store) List(ctx context.Context, filter ListFilter) ([]Order, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, err
+	}
+
+	args := []any{string(filter.TenantID())}
+	conds := []string{"tenant_id = $1"}
+
+	if filter.CustomerID != nil {
+		cid, err := domain.NewCustomerID(string(*filter.CustomerID))
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, string(cid))
+		conds = append(conds, fmt.Sprintf("customer_id = $%d", len(args)))
+	}
+	if filter.Status != nil {
+		args = append(args, string(*filter.Status))
+		conds = append(conds, fmt.Sprintf("status = $%d", len(args)))
+	}
+	if filter.From != nil {
+		args = append(args, filter.From.UTC())
+		conds = append(conds, fmt.Sprintf("created_at >= $%d", len(args)))
+	}
+	if filter.To != nil {
+		args = append(args, filter.To.UTC())
+		conds = append(conds, fmt.Sprintf("created_at <= $%d", len(args)))
+	}
+
+	args = append(args, filter.Limit)
+	query := fmt.Sprintf(`
+		SELECT id, tenant_id, customer_id, amount_minor, currency, status, created_at, updated_at, paid_at, dispatched_at
+		FROM orders.orders
+		WHERE %s
+		ORDER BY created_at DESC, id DESC
+		LIMIT $%d
+	`, strings.Join(conds, " AND "), len(args))
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list orders: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]Order, 0)
+	for rows.Next() {
+		o, err := scanOrder(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, o)
+	}
+	return result, rows.Err()
+}
+
 // TransitionStatus atomically advances an order under a row lock and reports whether the state changed.
 func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, id domain.OrderID, target Status, now time.Time) (Order, bool, error) {
 	if tenantID == "" {

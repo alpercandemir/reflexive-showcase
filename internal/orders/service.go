@@ -82,6 +82,13 @@ func (s *Service) GetOrder(ctx context.Context, tenantID domain.TenantID, id dom
 	return s.store.Get(ctx, tid, oid)
 }
 
+func (s *Service) ListOrders(ctx context.Context, filter ListFilter) ([]Order, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, err
+	}
+	return s.store.List(ctx, filter)
+}
+
 func (s *Service) GetOrderForCustomer(ctx context.Context, tenantID domain.TenantID, customerID domain.CustomerID, id domain.OrderID) (Order, error) {
 	cid, err := domain.NewCustomerID(string(customerID))
 	if err != nil {

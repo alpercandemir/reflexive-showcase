@@ -55,3 +55,60 @@ type CreateOrderInput struct {
 	CustomerID domain.CustomerID
 	Money      domain.Money
 }
+
+func ParseStatus(s string) (Status, error) {
+	switch Status(s) {
+	case StatusCreated, StatusPaid, StatusDispatched:
+		return Status(s), nil
+	default:
+		return "", fmt.Errorf("%w: invalid order status %q", domain.ErrValidation, s)
+	}
+}
+
+// ListFilter enforces tenant scoping at the type level (Rung 1 safeguard).
+type ListFilter struct {
+	tenantID   domain.TenantID
+	CustomerID *domain.CustomerID
+	Status     *Status
+	From       *time.Time
+	To         *time.Time
+	Limit      int
+}
+
+func NewListFilter(tenantID domain.TenantID) (ListFilter, error) {
+	tid, err := domain.NewTenantID(string(tenantID))
+	if err != nil {
+		return ListFilter{}, err
+	}
+	return ListFilter{
+		tenantID: tid,
+		Limit:    50,
+	}, nil
+}
+
+func (f ListFilter) TenantID() domain.TenantID {
+	return f.tenantID
+}
+
+func (f ListFilter) Validate() error {
+	if _, err := domain.NewTenantID(string(f.tenantID)); err != nil {
+		return err
+	}
+	if f.CustomerID != nil {
+		if _, err := domain.NewCustomerID(string(*f.CustomerID)); err != nil {
+			return err
+		}
+	}
+	if f.Status != nil {
+		if _, err := ParseStatus(string(*f.Status)); err != nil {
+			return err
+		}
+	}
+	if f.From != nil && f.To != nil && f.From.After(*f.To) {
+		return fmt.Errorf("%w: 'from' timestamp cannot be after 'to'", domain.ErrValidation)
+	}
+	if f.Limit <= 0 || f.Limit > 100 {
+		return fmt.Errorf("%w: limit must be between 1 and 100", domain.ErrValidation)
+	}
+	return nil
+}

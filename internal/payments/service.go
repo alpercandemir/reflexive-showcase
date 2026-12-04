@@ -255,7 +255,11 @@ func (s *Service) GetPaymentByOrderID(ctx context.Context, tenantID domain.Tenan
 	if err != nil {
 		return Payment{}, err
 	}
-	return s.store.GetByOrderID(ctx, tid, orderID)
+	oid, err := domain.NewOrderID(string(orderID))
+	if err != nil {
+		return Payment{}, err
+	}
+	return s.store.GetByOrderID(ctx, tid, oid)
 }
 
 func (s *Service) GetPaymentByIdempotencyKey(ctx context.Context, tenantID domain.TenantID, key string) (Payment, bool, error) {

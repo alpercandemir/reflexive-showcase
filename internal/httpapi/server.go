@@ -62,6 +62,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /v1/orders/{id}/dispatch", s.handleDispatchOrder)
 	s.mux.HandleFunc("POST /v1/orders/{id}/cancel", s.handleCancelOrder)
 	s.mux.HandleFunc("GET /v1/orders/{id}/refunds", s.handleListOrderRefunds)
+	s.mux.HandleFunc("POST /v1/orders/{id}/refunds", s.handleCreatePartialRefund)
 	s.mux.HandleFunc("POST /v1/orders/{id}/payments/authorize", s.handleAuthorizePayment)
 	s.mux.HandleFunc("POST /v1/payments/{id}/capture", s.handleCapturePayment)
 	s.mux.HandleFunc("GET /v1/payments/{id}", s.handleGetPayment)
@@ -338,6 +339,83 @@ func (s *Server) handleListOrderRefunds(w http.ResponseWriter, r *http.Request) 
 		"refunds":  refunds,
 		"count":    len(refunds),
 	})
+}
+
+func (s *Server) handleCreatePartialRefund(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var req struct {
+		AmountMinor    int64  `json:"amount_minor"`
+		Currency       string `json:"currency"`
+		Reason         string `json:"reason"`
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+
+	bodyKey := strings.TrimSpace(req.IdempotencyKey)
+	headerKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if bodyKey != "" && headerKey != "" && bodyKey != headerKey {
+		writeDomainError(w, fmt.Errorf("%w: conflicting idempotency_key in body and Idempotency-Key header", domain.ErrValidation))
+		return
+	}
+	idempKey := bodyKey
+	if idempKey == "" {
+		idempKey = headerKey
+	}
+
+	o, err := s.orders.GetOrder(r.Context(), tenantID, domain.OrderID(r.PathValue("id")))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+
+	money, err := domain.NewMoney(req.AmountMinor, req.Currency)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if idempKey == "" {
+		writeDomainError(w, fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation))
+		return
+	}
+
+	in := payments.PartialRefundInput{
+		TenantID:       tenantID,
+		OrderID:        o.ID,
+		Money:          money,
+		Reason:         strings.TrimSpace(req.Reason),
+		IdempotencyKey: idempKey,
+	}
+	if !o.Status.SupportsPartialRefund() {
+		existing, found, err := s.payments.LookupPartialRefundReplay(r.Context(), in)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		if found {
+			writeJSON(w, http.StatusOK, existing)
+			return
+		}
+		writeDomainError(w, fmt.Errorf("%w: cannot issue partial refund for order in status %s", domain.ErrInvalidTransition, o.Status))
+		return
+	}
+
+	ref, created, err := s.payments.CreatePartialRefund(r.Context(), in)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, ref)
 }
 
 func (s *Server) handleAuthorizePayment(w http.ResponseWriter, r *http.Request) {

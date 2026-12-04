@@ -464,6 +464,278 @@ func (s *Service) ListRefundsByOrder(ctx context.Context, tenantID domain.Tenant
 	return s.store.ListRefundsByOrder(ctx, tid, oid)
 }
 
+const defaultPartialRefundReason = "support_partial_refund"
+
+// LookupPartialRefundReplay checks whether an idempotency key already belongs to a partial refund
+// for this tenant. Returns (existing, true, nil) on exact replay, ErrConflict on payload mismatch,
+// and (Refund{}, false, nil) if the key has not been seen yet.
+func (s *Service) LookupPartialRefundReplay(ctx context.Context, in PartialRefundInput) (Refund, bool, error) {
+	tid, oid, idempKey, money, rawReason, err := validatePartialRefundInput(in)
+	if err != nil {
+		return Refund{}, false, err
+	}
+	existing, found, err := s.store.FindRefundByIdempotencyKey(ctx, tid, idempKey)
+	if err != nil || !found {
+		return Refund{}, false, err
+	}
+	if !partialRefundMatches(existing, oid, money, rawReason) {
+		return Refund{}, false, fmt.Errorf("%w: idempotency_key %q was already used for a different order, amount, currency, or reason", domain.ErrConflict, idempKey)
+	}
+	return existing, true, nil
+}
+
+// CreatePartialRefund creates and submits a support-initiated partial refund against a CAPTURED payment.
+// It persists a stable RefundID and tenant-namespaced ProviderRefundKey BEFORE calling the external provider,
+// enforces SUM(non-failed refunds) <= captured_amount_minor under a PostgreSQL payment row lock, and fails
+// closed to AMBIGUOUS on provider timeouts/503s for lookup-based reconciliation (never blind retries).
+func (s *Service) CreatePartialRefund(ctx context.Context, in PartialRefundInput) (Refund, bool, error) {
+	tid, oid, idempKey, money, rawReason, err := validatePartialRefundInput(in)
+	if err != nil {
+		return Refund{}, false, err
+	}
+	reason := rawReason
+	if reason == "" {
+		reason = defaultPartialRefundReason
+	}
+
+	now := s.clock.Now()
+	refundID := domain.RefundID(domain.GenerateID("ref"))
+	candidate := Refund{
+		ID:                refundID,
+		TenantID:          tid,
+		OrderID:           oid,
+		IdempotencyKey:    idempKey,
+		Reason:            reason,
+		AmountMinor:       money.AmountMinor,
+		Currency:          money.Currency,
+		Status:            RefundStatusPending,
+		ProviderRefundKey: ProviderRefundKey(tid, refundID),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+
+	ref, captureRef, created, err := s.store.CreatePendingPartialRefund(ctx, candidate)
+	if err != nil {
+		return Refund{}, false, err
+	}
+	if !created {
+		if !partialRefundMatches(ref, oid, money, rawReason) {
+			return Refund{}, false, fmt.Errorf("%w: idempotency_key %q was already used for a different order, amount, currency, or reason", domain.ErrConflict, idempKey)
+		}
+		return ref, false, nil
+	}
+
+	attemptTime := s.clock.Now()
+	claimed, err := s.store.MarkRefundSubmittedAttempt(ctx, ref.TenantID, ref.ID, attemptTime)
+	if err != nil {
+		return Refund{}, false, fmt.Errorf("mark partial refund attempt: %w", err)
+	}
+	if !claimed {
+		reloaded, rerr := s.store.GetRefund(ctx, ref.TenantID, ref.ID)
+		return reloaded, true, rerr
+	}
+	ref.SubmittedAt = &attemptTime
+
+	rec, err := s.provider.Refund(ctx, captureRef, ref.ProviderRefundKey, money)
+	persistCtx, cancel := detachedPersistCtx(ctx)
+	defer cancel()
+	doneTime := s.clock.Now()
+
+	confirmable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous}
+	ambiguatable := []RefundStatus{RefundStatusPending, RefundStatusAmbiguous}
+
+	if err != nil {
+		if errors.Is(err, domain.ErrProviderDeclined) || errors.Is(err, domain.ErrValidation) {
+			ref.Status = RefundStatusFailed
+			ref.LastError = err.Error()
+			ref.UpdatedAt = doneTime
+			updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, ambiguatable, "refund.failed", map[string]any{
+				"refund_id":       string(ref.ID),
+				"idempotency_key": ref.IdempotencyKey,
+				"error":           err.Error(),
+			}, nil)
+			if uerr != nil {
+				return Refund{}, false, fmt.Errorf("persist failed partial refund: %w", uerr)
+			}
+			if !updated {
+				reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+				return reloaded, true, rerr
+			}
+			s.metrics.Inc("refunds_failed_total")
+			return Refund{}, false, err
+		}
+
+		// Fail closed: any timeout, 503, context error, or unknown outcome is AMBIGUOUS and resolved
+		// via lookup/reconciliation rather than blindly retried.
+		ref.Status = RefundStatusAmbiguous
+		ref.LastError = err.Error()
+		ref.UpdatedAt = doneTime
+		updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, ambiguatable, "refund.ambiguous", map[string]any{
+			"refund_id":       string(ref.ID),
+			"idempotency_key": ref.IdempotencyKey,
+			"error":           err.Error(),
+		}, nil)
+		if uerr != nil {
+			return Refund{}, false, fmt.Errorf("persist ambiguous partial refund: %w", uerr)
+		}
+		if !updated {
+			reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+			return reloaded, true, rerr
+		}
+		s.metrics.Inc("refunds_ambiguous_total")
+		s.logger.Warn("partial refund ambiguous",
+			"correlation_id", domain.CorrelationIDFromContext(ctx),
+			"tenant_id", string(ref.TenantID),
+			"order_id", string(ref.OrderID),
+			"payment_id", string(ref.PaymentID),
+			"refund_id", string(ref.ID),
+			"amount_minor", ref.AmountMinor,
+			"currency", ref.Currency,
+			"error", err.Error(),
+		)
+		return ref, true, nil
+	}
+
+	if rec.AmountMinor != ref.AmountMinor || rec.Currency != ref.Currency {
+		ref.Status = RefundStatusNeedsReconciliation
+		ref.LastError = "provider refund response amount/currency mismatch"
+		ref.UpdatedAt = doneTime
+		updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, confirmable, "refund.needs_reconciliation", map[string]any{
+			"refund_id": string(ref.ID),
+			"reason":    "provider_response_mismatch",
+		}, &RefundTransitionSideEffects{
+			TaskReason: "provider_response_mismatch",
+			TaskDetails: map[string]any{
+				"provider_ref":    rec.ProviderRef,
+				"provider_amount": rec.AmountMinor,
+				"recorded_amount": ref.AmountMinor,
+				"provider_curr":   rec.Currency,
+				"recorded_curr":   ref.Currency,
+			},
+		})
+		if uerr != nil {
+			return Refund{}, false, fmt.Errorf("escalate mismatched partial refund: %w", uerr)
+		}
+		if updated {
+			s.metrics.Inc("refunds_escalated_total")
+		} else {
+			reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+			return reloaded, true, rerr
+		}
+		return ref, true, nil
+	}
+
+	switch rec.Status {
+	case "PENDING":
+		ref.Status = RefundStatusSubmitted
+		ref.ProviderRefundRef = rec.ProviderRef
+		ref.LastError = ""
+		ref.UpdatedAt = doneTime
+		updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, ambiguatable, "refund.submitted", map[string]any{
+			"refund_id":       string(ref.ID),
+			"idempotency_key": ref.IdempotencyKey,
+			"provider_ref":    rec.ProviderRef,
+		}, nil)
+		if uerr != nil {
+			return Refund{}, false, uerr
+		}
+		if updated {
+			s.metrics.Inc("refunds_submitted_total")
+		} else {
+			reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+			return reloaded, true, rerr
+		}
+
+	case "REFUNDED":
+		ref.Status = RefundStatusConfirmed
+		ref.ProviderRefundRef = rec.ProviderRef
+		ref.ConfirmedAt = &doneTime
+		ref.LastError = ""
+		ref.UpdatedAt = doneTime
+		updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, confirmable, "refund.confirmed", map[string]any{
+			"refund_id":       string(ref.ID),
+			"idempotency_key": ref.IdempotencyKey,
+			"provider_ref":    rec.ProviderRef,
+		}, nil)
+		if uerr != nil {
+			return Refund{}, false, uerr
+		}
+		if updated {
+			s.metrics.Inc("refunds_confirmed_total")
+		} else {
+			reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+			return reloaded, true, rerr
+		}
+
+	default:
+		ref.Status = RefundStatusNeedsReconciliation
+		ref.LastError = fmt.Sprintf("unexpected provider refund status %q", rec.Status)
+		ref.UpdatedAt = doneTime
+		updated, uerr := s.store.UpdateRefundGuarded(persistCtx, ref, confirmable, "refund.needs_reconciliation", map[string]any{
+			"refund_id": string(ref.ID),
+			"reason":    "provider_unexpected_status",
+		}, &RefundTransitionSideEffects{
+			TaskReason: "provider_unexpected_status",
+			TaskDetails: map[string]any{
+				"provider_ref":    rec.ProviderRef,
+				"provider_status": rec.Status,
+			},
+		})
+		if uerr != nil {
+			return Refund{}, false, fmt.Errorf("escalate unexpected partial refund status: %w", uerr)
+		}
+		if updated {
+			s.metrics.Inc("refunds_escalated_total")
+		} else {
+			reloaded, rerr := s.store.GetRefund(persistCtx, ref.TenantID, ref.ID)
+			return reloaded, true, rerr
+		}
+	}
+
+	s.logger.Info("partial refund processed",
+		"correlation_id", domain.CorrelationIDFromContext(ctx),
+		"tenant_id", string(ref.TenantID),
+		"order_id", string(ref.OrderID),
+		"payment_id", string(ref.PaymentID),
+		"refund_id", string(ref.ID),
+		"amount_minor", ref.AmountMinor,
+		"currency", ref.Currency,
+		"status", string(ref.Status),
+		"provider_refund_ref", ref.ProviderRefundRef,
+	)
+	return ref, true, nil
+}
+
+func validatePartialRefundInput(in PartialRefundInput) (domain.TenantID, domain.OrderID, string, domain.Money, string, error) {
+	tid, err := domain.NewTenantID(string(in.TenantID))
+	if err != nil {
+		return "", "", "", domain.Money{}, "", err
+	}
+	oid, err := domain.NewOrderID(string(in.OrderID))
+	if err != nil {
+		return "", "", "", domain.Money{}, "", err
+	}
+	idempKey := strings.TrimSpace(in.IdempotencyKey)
+	if idempKey == "" {
+		return "", "", "", domain.Money{}, "", fmt.Errorf("%w: idempotency_key is required", domain.ErrValidation)
+	}
+	money, err := domain.NewMoney(in.Money.AmountMinor, in.Money.Currency)
+	if err != nil {
+		return "", "", "", domain.Money{}, "", err
+	}
+	return tid, oid, idempKey, money, strings.TrimSpace(in.Reason), nil
+}
+
+func partialRefundMatches(existing Refund, orderID domain.OrderID, money domain.Money, rawReason string) bool {
+	if existing.OrderID != orderID || existing.AmountMinor != money.AmountMinor || existing.Currency != money.Currency {
+		return false
+	}
+	if rawReason != "" && existing.Reason != rawReason {
+		return false
+	}
+	return true
+}
+
 func (s *Service) ListOpenReconciliationTasks(ctx context.Context, tenantID domain.TenantID) ([]ReconciliationTask, error) {
 	if tenantID != "" {
 		tid, err := domain.NewTenantID(string(tenantID))

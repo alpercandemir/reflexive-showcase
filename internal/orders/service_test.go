@@ -34,6 +34,24 @@ func TestOrderStatusTransitions(t *testing.T) {
 	}
 }
 
+func TestOrderStatusSupportsPartialRefund(t *testing.T) {
+	if !StatusPaid.SupportsPartialRefund() {
+		t.Fatalf("expected PAID to support partial refunds")
+	}
+	if !StatusDispatched.SupportsPartialRefund() {
+		t.Fatalf("expected DISPATCHED to support partial refunds")
+	}
+	if StatusCreated.SupportsPartialRefund() {
+		t.Fatalf("expected CREATED not to support partial refunds")
+	}
+	if StatusCancelled.SupportsPartialRefund() {
+		t.Fatalf("expected CANCELLED not to support partial refunds")
+	}
+	if Status("UNKNOWN").SupportsPartialRefund() {
+		t.Fatalf("expected unknown status not to support partial refunds")
+	}
+}
+
 func TestListFilterValidation(t *testing.T) {
 	if err := (ListFilter{}).Validate(); !errors.Is(err, domain.ErrValidation) {
 		t.Fatalf("expected zero-value ListFilter rejected, got %v", err)

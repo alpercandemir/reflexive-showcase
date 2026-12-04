@@ -1,0 +1,266 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/alpercandemir/reflexive-showcase/internal/domain"
+	"github.com/alpercandemir/reflexive-showcase/internal/orders"
+	"github.com/alpercandemir/reflexive-showcase/internal/payments"
+	"github.com/alpercandemir/reflexive-showcase/internal/platform"
+)
+
+type Server struct {
+	orders   *orders.Service
+	payments *payments.Service
+	metrics  *platform.Metrics
+	flags    *platform.FeatureFlags
+	logger   *slog.Logger
+	mux      *http.ServeMux
+}
+
+func NewServer(orderSvc *orders.Service, paymentSvc *payments.Service, metrics *platform.Metrics, flags *platform.FeatureFlags, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = platform.NewLogger(nil)
+	}
+	s := &Server{
+		orders:   orderSvc,
+		payments: paymentSvc,
+		metrics:  metrics,
+		flags:    flags,
+		logger:   logger,
+		mux:      http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	corrID := strings.TrimSpace(r.Header.Get("X-Correlation-ID"))
+	if corrID == "" {
+		corrID = domain.GenerateID("corr")
+	}
+	ctx := domain.WithCorrelationID(r.Context(), corrID)
+	w.Header().Set("X-Correlation-ID", corrID)
+	s.mux.ServeHTTP(w, r.WithContext(ctx))
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+	s.mux.HandleFunc("POST /v1/orders", s.handleCreateOrder)
+	s.mux.HandleFunc("GET /v1/orders/{id}", s.handleGetOrder)
+	s.mux.HandleFunc("POST /v1/orders/{id}/dispatch", s.handleDispatchOrder)
+	s.mux.HandleFunc("POST /v1/orders/{id}/payments/authorize", s.handleAuthorizePayment)
+	s.mux.HandleFunc("POST /v1/payments/{id}/capture", s.handleCapturePayment)
+	s.mux.HandleFunc("GET /v1/payments/{id}", s.handleGetPayment)
+	s.mux.HandleFunc("POST /v1/webhooks/provider", s.handleProviderWebhook)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(s.metrics.RenderPrometheus()))
+}
+
+func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var req struct {
+		CustomerID  string `json:"customer_id"`
+		AmountMinor int64  `json:"amount_minor"`
+		Currency    string `json:"currency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	money, err := domain.NewMoney(req.AmountMinor, req.Currency)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	o, err := s.orders.CreateOrder(r.Context(), orders.CreateOrderInput{
+		TenantID:   tenantID,
+		CustomerID: domain.CustomerID(req.CustomerID),
+		Money:      money,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, o)
+}
+
+func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	orderID := domain.OrderID(r.PathValue("id"))
+	if cust := strings.TrimSpace(r.Header.Get("X-Customer-ID")); cust != "" {
+		o, err := s.orders.GetOrderForCustomer(r.Context(), tenantID, domain.CustomerID(cust), orderID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, o)
+		return
+	}
+	o, err := s.orders.GetOrder(r.Context(), tenantID, orderID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
+func (s *Server) handleDispatchOrder(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	o, err := s.orders.DispatchOrder(r.Context(), tenantID, domain.OrderID(r.PathValue("id")))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
+}
+
+func (s *Server) handleAuthorizePayment(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var req struct {
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+
+	o, err := s.orders.GetOrder(r.Context(), tenantID, domain.OrderID(r.PathValue("id")))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	p, err := s.payments.Authorize(r.Context(), payments.AuthorizeInput{
+		TenantID:       tenantID,
+		OrderID:        o.ID,
+		CustomerID:     o.CustomerID,
+		Money:          o.Money(),
+		IdempotencyKey: req.IdempotencyKey,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, p)
+}
+
+func (s *Server) handleCapturePayment(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var req struct {
+		IdempotencyKey string `json:"idempotency_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	if req.IdempotencyKey == "" {
+		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	}
+
+	p, err := s.payments.Capture(r.Context(), payments.CaptureInput{
+		TenantID:       tenantID,
+		PaymentID:      domain.PaymentID(r.PathValue("id")),
+		IdempotencyKey: req.IdempotencyKey,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleGetPayment(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	p, err := s.payments.GetPayment(r.Context(), tenantID, domain.PaymentID(r.PathValue("id")))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleProviderWebhook(w http.ResponseWriter, r *http.Request) {
+	var req payments.WebhookInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+	processed, err := s.payments.HandleWebhook(r.Context(), req)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"event_id":  req.EventID,
+		"processed": processed,
+	})
+}
+
+func requireTenant(r *http.Request) (domain.TenantID, error) {
+	return domain.NewTenantID(r.Header.Get("X-Tenant-ID"))
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, domain.ErrValidation):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, domain.ErrForbidden):
+		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, domain.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, domain.ErrInvalidTransition), errors.Is(err, domain.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, "internal server error")
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

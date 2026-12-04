@@ -1,0 +1,63 @@
+{
+  "contract": "order-payment-http-api",
+  "version": "1.0.0",
+  "required_headers": ["X-Tenant-ID"],
+  "optional_headers": ["X-Customer-ID", "X-Correlation-ID", "Idempotency-Key"],
+  "endpoints": [
+    {
+      "method": "GET",
+      "path": "/healthz",
+      "success_status": 200
+    },
+    {
+      "method": "GET",
+      "path": "/metrics",
+      "success_status": 200
+    },
+    {
+      "method": "POST",
+      "path": "/v1/orders",
+      "success_status": 201,
+      "request_required_fields": ["customer_id", "amount_minor", "currency"],
+      "response_required_fields": ["id", "tenant_id", "customer_id", "amount_minor", "currency", "status", "created_at"]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/orders/{id}",
+      "success_status": 200,
+      "response_required_fields": ["id", "tenant_id", "customer_id", "amount_minor", "currency", "status", "created_at"]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/orders/{id}/dispatch",
+      "success_status": 200,
+      "response_required_fields": ["id", "status", "dispatched_at"]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/orders/{id}/payments/authorize",
+      "success_status": 201,
+      "request_required_fields": ["idempotency_key"],
+      "response_required_fields": ["id", "order_id", "tenant_id", "amount_minor", "currency", "status", "idempotency_key"]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/payments/{id}/capture",
+      "success_status": 200,
+      "request_required_fields": ["idempotency_key"],
+      "response_required_fields": ["id", "order_id", "status", "captured_amount_minor"]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/payments/{id}",
+      "success_status": 200,
+      "response_required_fields": ["id", "order_id", "tenant_id", "amount_minor", "currency", "status"]
+    },
+    {
+      "method": "POST",
+      "path": "/v1/webhooks/provider",
+      "success_status": 200,
+      "request_required_fields": ["event_id", "event_type", "provider_ref", "amount_minor", "currency"]
+    }
+  ]
+}

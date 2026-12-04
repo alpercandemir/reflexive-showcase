@@ -1,0 +1,18 @@
+# Protected verification, contracts, and policy owners.
+# Enable "Require review from Code Owners" in GitHub branch ruleset for `main`.
+
+# CI workflows, PR template, and CODEOWNERS itself
+/.github/ @alpercandemir
+
+# Protected baseline suites and shared contracts
+/tests/protected/ @alpercandemir
+/tests/architecture/ @alpercandemir
+/contracts/ @alpercandemir
+
+# Local/CI verification scripts, DB role boundary setup, build surface, dependency lockfile, and agent router
+/scripts/verify* @alpercandemir
+/db/init/ @alpercandemir
+/Makefile @alpercandemir
+/go.mod @alpercandemir
+/go.sum @alpercandemir
+/AGENTS.md @alpercandemir

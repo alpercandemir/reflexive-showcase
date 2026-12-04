@@ -68,7 +68,11 @@ func (s *Store) List(ctx context.Context, filter ListFilter) ([]Order, error) {
 	conds := []string{"tenant_id = $1"}
 
 	if filter.CustomerID != nil {
-		args = append(args, string(*filter.CustomerID))
+		cid, err := domain.NewCustomerID(string(*filter.CustomerID))
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, string(cid))
 		conds = append(conds, fmt.Sprintf("customer_id = $%d", len(args)))
 	}
 	if filter.Status != nil {

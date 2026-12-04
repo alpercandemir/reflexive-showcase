@@ -14,7 +14,7 @@ Keep code simple, explicit, and easy to reason about locally.
 
 - All `/v1/*` requests require `X-Tenant-ID` header (and `X-Customer-ID` where caller ownership applies).
 - Propagate or generate `X-Correlation-ID` on every request and attach it to structured `slog` logs.
-- Keep `internal/httpapi/` thin: parse inputs, map domain errors (`ErrNotFound -> 404`, `ErrForbidden -> 403`, `ErrInvalidTransition / ErrConflict -> 409`, `ErrValidation -> 400`), return JSON. Never place business rules or SQL in handlers.
+- Keep `internal/httpapi/` thin: parse inputs, map domain errors (`ErrNotFound -> 404`, `ErrForbidden -> 403`, `ErrInvalidTransition / ErrConflict -> 409`, `ErrProviderDeclined -> 422`, `ErrValidation -> 400`), return JSON. Never place business rules or SQL in handlers.
 
 ## Dependencies & Testing
 

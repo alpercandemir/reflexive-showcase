@@ -145,7 +145,7 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := r.URL.Query()
-	queryCust := strings.TrimSpace(q.Get("customer_id"))
+	queryCusts := q["customer_id"]
 	headerCust := strings.TrimSpace(r.Header.Get("X-Customer-ID"))
 	if headerCust != "" {
 		cid, err := domain.NewCustomerID(headerCust)
@@ -153,18 +153,24 @@ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
 			writeDomainError(w, err)
 			return
 		}
-		if queryCust != "" && queryCust != string(cid) {
-			writeDomainError(w, fmt.Errorf("%w: customer_id query conflicts with authenticated X-Customer-ID", domain.ErrForbidden))
-			return
+		for _, qc := range queryCusts {
+			qc = strings.TrimSpace(qc)
+			if qc != "" && qc != string(cid) {
+				writeDomainError(w, fmt.Errorf("%w: customer_id query conflicts with authenticated X-Customer-ID", domain.ErrForbidden))
+				return
+			}
 		}
 		filter.CustomerID = &cid
-	} else if queryCust != "" {
-		cid, err := domain.NewCustomerID(queryCust)
-		if err != nil {
-			writeDomainError(w, err)
-			return
+	} else if len(queryCusts) > 0 {
+		qc := strings.TrimSpace(queryCusts[0])
+		if qc != "" {
+			cid, err := domain.NewCustomerID(qc)
+			if err != nil {
+				writeDomainError(w, err)
+				return
+			}
+			filter.CustomerID = &cid
 		}
-		filter.CustomerID = &cid
 	}
 
 	if rawStatus := strings.TrimSpace(q.Get("status")); rawStatus != "" {

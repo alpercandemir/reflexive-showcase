@@ -120,7 +120,10 @@ func (s *Store) GetByOrderID(ctx context.Context, tenantID domain.TenantID, orde
 		SELECT `+paymentSelectCols+`
 		FROM payments.payments
 		WHERE tenant_id = $1 AND order_id = $2
-		ORDER BY created_at DESC
+		ORDER BY CASE WHEN status IN ('REJECTED', 'FAILED') THEN 1 ELSE 0 END ASC,
+		         created_at DESC,
+		         updated_at DESC,
+		         id DESC
 		LIMIT 1
 	`, string(tenantID), string(orderID))
 	return scanPayment(row)

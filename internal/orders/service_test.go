@@ -23,6 +23,9 @@ func TestOrderStatusTransitions(t *testing.T) {
 }
 
 func TestListFilterValidation(t *testing.T) {
+	if err := (ListFilter{}).Validate(); !errors.Is(err, domain.ErrValidation) {
+		t.Fatalf("expected zero-value ListFilter rejected, got %v", err)
+	}
 	if _, err := NewListFilter(""); !errors.Is(err, domain.ErrValidation) {
 		t.Fatalf("expected empty tenant_id rejected, got %v", err)
 	}

@@ -176,6 +176,9 @@ func (s *Store) EnsureRefundRecord(ctx context.Context, r Refund) (Refund, bool,
 		return Refund{}, false, err
 	}
 
+	if r.AmountMinor <= 0 {
+		return Refund{}, false, fmt.Errorf("%w: refund amount_minor must be positive", domain.ErrValidation)
+	}
 	if payStatus != string(StatusCaptured) || capturedMinor <= 0 {
 		return Refund{}, false, fmt.Errorf("%w: payment %s is not captured", domain.ErrInvalidTransition, r.PaymentID)
 	}
@@ -191,7 +194,7 @@ func (s *Store) EnsureRefundRecord(ctx context.Context, r Refund) (Refund, bool,
 	`, string(r.TenantID), string(r.PaymentID)).Scan(&alreadyRefunded); err != nil {
 		return Refund{}, false, fmt.Errorf("sum existing refunds: %w", err)
 	}
-	if alreadyRefunded+r.AmountMinor > capturedMinor {
+	if r.AmountMinor > capturedMinor-alreadyRefunded {
 		return Refund{}, false, fmt.Errorf("%w: refund total (%d + %d) exceeds captured amount (%d)",
 			domain.ErrConflict, alreadyRefunded, r.AmountMinor, capturedMinor)
 	}
@@ -250,8 +253,8 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 		UPDATE payments.refunds
 		SET status = $3,
 		    provider_refund_ref = COALESCE(NULLIF($4, ''), provider_refund_ref),
-		    submitted_at = COALESCE($5, submitted_at),
-		    confirmed_at = COALESCE($6, confirmed_at),
+		    submitted_at = COALESCE(submitted_at, $5),
+		    confirmed_at = COALESCE(confirmed_at, $6),
 		    last_error = NULLIF($7, ''),
 		    updated_at = $8
 		WHERE tenant_id = $1 AND id = $2 AND status = ANY($9)
@@ -316,6 +319,7 @@ func (s *Store) ListUnconfirmedRefunds(ctx context.Context) ([]Refund, error) {
 		SELECT `+refundSelectCols+`
 		FROM payments.refunds
 		WHERE status IN ('SUBMITTED', 'AMBIGUOUS', 'NEEDS_RECONCILIATION')
+		   OR (status = 'PENDING' AND submitted_at IS NOT NULL)
 		ORDER BY created_at ASC
 	`)
 	if err != nil {
@@ -440,7 +444,83 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		return false, false, false, err
 	}
 
+	// Guard FAILED refunds so excluded-from-ceiling rows can never be confirmed by late webhooks.
+	if r.Status == RefundStatusFailed {
+		details, _ := json.Marshal(map[string]any{
+			"event_id":     wh.EventID,
+			"provider_ref": wh.ProviderRef,
+			"status":       string(r.Status),
+		})
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
+			VALUES ($1, $2, $3, 'refund_webhook_for_failed', 'OPEN', $4, $5)
+			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
+		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
+			return false, true, false, err
+		}
+		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_for_failed", map[string]any{
+			"refund_id": string(r.ID), "event_id": wh.EventID,
+		}, now); err != nil {
+			return false, true, false, err
+		}
+		return true, true, false, tx.Commit(ctx)
+	}
+
+	// Always validate amount, currency, key, and provider_ref consistency FIRST—even if already CONFIRMED.
+	hasMismatch := wh.AmountMinor != r.AmountMinor ||
+		wh.Currency != r.Currency ||
+		(r.ProviderRefundRef != "" && r.ProviderRefundRef != wh.ProviderRef) ||
+		(wh.IdempotencyKey != "" && wh.IdempotencyKey != r.ProviderRefundKey)
+	if hasMismatch {
+		details, _ := json.Marshal(map[string]any{
+			"event_id":           wh.EventID,
+			"webhook_amount":     wh.AmountMinor,
+			"recorded_amount":    r.AmountMinor,
+			"webhook_curr":       wh.Currency,
+			"recorded_curr":      r.Currency,
+			"webhook_ref":        wh.ProviderRef,
+			"recorded_reference": r.ProviderRefundRef,
+			"recorded_status":    string(r.Status),
+		})
+		if r.Status != RefundStatusConfirmed {
+			if _, err := tx.Exec(ctx, `
+				UPDATE payments.refunds
+				SET status = 'NEEDS_RECONCILIATION', last_error = 'refund webhook mismatch', updated_at = $3
+				WHERE tenant_id = $1 AND id = $2
+			`, string(r.TenantID), string(r.ID), now); err != nil {
+				return false, true, false, err
+			}
+			if r.CancellationID != "" {
+				if _, err := tx.Exec(ctx, `
+					UPDATE orders.refund_instructions
+					SET status = 'NEEDS_RECONCILIATION', last_error = 'refund webhook mismatch', updated_at = $2
+					WHERE id = $1 AND status <> 'COMPLETED'
+				`, r.CancellationID, now); err != nil {
+					return false, true, false, err
+				}
+			}
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
+			VALUES ($1, $2, $3, 'refund_webhook_mismatch', 'OPEN', $4, $5)
+			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
+		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
+			return false, true, false, err
+		}
+		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_mismatch", map[string]any{
+			"refund_id":       string(r.ID),
+			"event_id":        wh.EventID,
+			"webhook_amount":  wh.AmountMinor,
+			"recorded_amount": r.AmountMinor,
+		}, now); err != nil {
+			return false, true, false, err
+		}
+		return true, true, false, tx.Commit(ctx)
+	}
+
 	if r.Status == RefundStatusConfirmed {
+		// Iteration D initial defensive behavior: opens a review task on matching late confirmation
+		// (surfaced during Iteration E Pilot 1 and refined in the outer reflexive loop).
 		details, _ := json.Marshal(map[string]any{
 			"event_id":           wh.EventID,
 			"provider_ref":       wh.ProviderRef,
@@ -455,31 +535,9 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
 			return false, true, false, err
 		}
-		return true, true, false, tx.Commit(ctx)
-	}
-
-	if wh.AmountMinor != r.AmountMinor || wh.Currency != r.Currency || (r.ProviderRefundRef != "" && r.ProviderRefundRef != wh.ProviderRef) {
-		details, _ := json.Marshal(map[string]any{
-			"event_id":           wh.EventID,
-			"webhook_amount":     wh.AmountMinor,
-			"recorded_amount":    r.AmountMinor,
-			"webhook_curr":       wh.Currency,
-			"recorded_curr":      r.Currency,
-			"webhook_ref":        wh.ProviderRef,
-			"recorded_reference": r.ProviderRefundRef,
-		})
-		if _, err := tx.Exec(ctx, `
-			UPDATE payments.refunds
-			SET status = 'NEEDS_RECONCILIATION', last_error = 'refund webhook mismatch', updated_at = $3
-			WHERE tenant_id = $1 AND id = $2
-		`, string(r.TenantID), string(r.ID), now); err != nil {
-			return false, true, false, err
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
-			VALUES ($1, $2, $3, 'refund_webhook_mismatch', 'OPEN', $4, $5)
-			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
-		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
+		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.late_webhook", map[string]any{
+			"refund_id": string(r.ID), "event_id": wh.EventID,
+		}, now); err != nil {
 			return false, true, false, err
 		}
 		return true, true, false, tx.Commit(ctx)

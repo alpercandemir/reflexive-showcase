@@ -17,8 +17,9 @@ import (
 type Store struct {
 	pool *pgxpool.Pool
 
-	hookMu             sync.RWMutex
-	beforeCancelCommit func()
+	hookMu               sync.RWMutex
+	beforeCancelCommit   func()
+	beforeDispatchCommit func()
 }
 
 func NewStore(ordersPool *pgxpool.Pool) *Store {
@@ -31,9 +32,24 @@ func (s *Store) SetBeforeCancelCommitHook(fn func()) {
 	s.beforeCancelCommit = fn
 }
 
+func (s *Store) SetBeforeDispatchCommitHook(fn func()) {
+	s.hookMu.Lock()
+	defer s.hookMu.Unlock()
+	s.beforeDispatchCommit = fn
+}
+
 func (s *Store) runBeforeCancelCommitHook() {
 	s.hookMu.RLock()
 	fn := s.beforeCancelCommit
+	s.hookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Store) runBeforeDispatchCommitHook() {
+	s.hookMu.RLock()
+	fn := s.beforeDispatchCommit
 	s.hookMu.RUnlock()
 	if fn != nil {
 		fn()
@@ -175,6 +191,7 @@ func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, 
 	case StatusDispatched:
 		t := now
 		o.DispatchedAt = &t
+		s.runBeforeDispatchCommitHook()
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -206,10 +223,6 @@ func (s *Store) CancelOrder(ctx context.Context, tenantID domain.TenantID, custo
 	if tenantID == "" {
 		return CancelOrderResult{}, false, fmt.Errorf("%w: tenant_id required", domain.ErrValidation)
 	}
-
-	// Deterministic test barrier runs before acquiring FOR UPDATE so concurrency tests
-	// can force DispatchOrder to commit first and verify CancelOrder rejects cleanly.
-	s.runBeforeCancelCommitHook()
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -243,6 +256,9 @@ func (s *Store) CancelOrder(ctx context.Context, tenantID domain.TenantID, custo
 	if o.Status != StatusPaid {
 		return CancelOrderResult{}, false, fmt.Errorf("%w: order in status %s is not eligible for cancellation", domain.ErrInvalidTransition, o.Status)
 	}
+
+	// Hook fires AFTER FOR UPDATE is acquired so concurrency tests verify real PostgreSQL lock blocking.
+	s.runBeforeCancelCommitHook()
 
 	cancID := domain.GenerateID("canc")
 	refID := domain.RefundID(domain.GenerateID("ref"))

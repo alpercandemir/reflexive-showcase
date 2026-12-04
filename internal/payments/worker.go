@@ -138,14 +138,15 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 		}
 		return true, nil
 	}
-	if ref.Status == RefundStatusNeedsReconciliation {
+	if ref.Status == RefundStatusNeedsReconciliation || ref.Status == RefundStatusFailed {
 		if err := w.store.UpdateRefundInstruction(ctx, inst.CancellationID, "NEEDS_RECONCILIATION", now, ref.LastError, now); err != nil {
 			return true, err
 		}
 		return true, nil
 	}
 
-	nonTerminal := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous}
+	confirmable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous}
+	ambiguatable := []RefundStatus{RefundStatusPending, RefundStatusAmbiguous}
 
 	// Distinguish 4 external-dependency strategies:
 	// 1) Safe read-only lookup if a prior outbound attempt was recorded.
@@ -174,17 +175,17 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 				ref.ConfirmedAt = &t
 				ref.LastError = ""
 				ref.UpdatedAt = t
-				updated, err := w.store.UpdateRefundGuarded(ctx, ref, nonTerminal, "refund.reconciled_confirmed", map[string]any{
+				updated, err := w.store.UpdateRefundGuarded(ctx, ref, confirmable, "refund.reconciled_confirmed", map[string]any{
 					"refund_id":    string(ref.ID),
 					"provider_ref": rec.ProviderRef,
 				})
 				if err != nil {
 					return true, err
 				}
-				if err := w.store.UpdateRefundInstruction(ctx, inst.CancellationID, "COMPLETED", t, "", t); err != nil {
-					return true, err
-				}
 				if updated {
+					if err := w.store.UpdateRefundInstruction(ctx, inst.CancellationID, "COMPLETED", t, "", t); err != nil {
+						return true, err
+					}
 					w.metrics.Inc("refunds_confirmed_total")
 				}
 				return true, nil
@@ -231,11 +232,11 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 			return true, w.escalateRefund(persistCtx, ref, inst.CancellationID, "provider_refund_rejected", err.Error(),
 				map[string]any{"error": err.Error()}, doneTime)
 		}
-		// Fail closed: any timeout, unavailable, or unknown error marks AMBIGUOUS and retries safely.
+		// Fail closed: any timeout, unavailable, or unknown error marks AMBIGUOUS (never regressing SUBMITTED/CONFIRMED).
 		ref.Status = RefundStatusAmbiguous
 		ref.LastError = err.Error()
 		ref.UpdatedAt = doneTime
-		updated, uerr := w.store.UpdateRefundGuarded(persistCtx, ref, nonTerminal, "refund.ambiguous", map[string]any{
+		updated, uerr := w.store.UpdateRefundGuarded(persistCtx, ref, ambiguatable, "refund.ambiguous", map[string]any{
 			"refund_id": string(ref.ID),
 			"error":     err.Error(),
 		})
@@ -258,46 +259,54 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 			map[string]any{"provider_ref": rec.ProviderRef, "provider_amount": rec.AmountMinor, "recorded_amount": ref.AmountMinor}, doneTime)
 	}
 
-	if rec.Status == "PENDING" {
+	switch rec.Status {
+	case "PENDING":
 		ref.Status = RefundStatusSubmitted
 		ref.ProviderRefundRef = rec.ProviderRef
 		ref.LastError = ""
 		ref.UpdatedAt = doneTime
-		updated, err := w.store.UpdateRefundGuarded(persistCtx, ref, []RefundStatus{RefundStatusPending, RefundStatusAmbiguous}, "refund.submitted", map[string]any{
+		updated, err := w.store.UpdateRefundGuarded(persistCtx, ref, ambiguatable, "refund.submitted", map[string]any{
 			"refund_id":    string(ref.ID),
 			"provider_ref": rec.ProviderRef,
 		})
 		if err != nil {
 			return true, err
 		}
-		if err := w.store.UpdateRefundInstruction(persistCtx, inst.CancellationID, "COMPLETED", doneTime, "", doneTime); err != nil {
-			return true, err
-		}
 		if updated {
+			if err := w.store.UpdateRefundInstruction(persistCtx, inst.CancellationID, "COMPLETED", doneTime, "", doneTime); err != nil {
+				return true, err
+			}
 			w.metrics.Inc("refunds_submitted_total")
 		}
 		return true, nil
-	}
 
-	ref.Status = RefundStatusConfirmed
-	ref.ProviderRefundRef = rec.ProviderRef
-	ref.ConfirmedAt = &doneTime
-	ref.LastError = ""
-	ref.UpdatedAt = doneTime
-	updated, err := w.store.UpdateRefundGuarded(persistCtx, ref, nonTerminal, "refund.confirmed", map[string]any{
-		"refund_id":    string(ref.ID),
-		"provider_ref": rec.ProviderRef,
-	})
-	if err != nil {
-		return true, err
+	case "REFUNDED":
+		ref.Status = RefundStatusConfirmed
+		ref.ProviderRefundRef = rec.ProviderRef
+		ref.ConfirmedAt = &doneTime
+		ref.LastError = ""
+		ref.UpdatedAt = doneTime
+		updated, err := w.store.UpdateRefundGuarded(persistCtx, ref, confirmable, "refund.confirmed", map[string]any{
+			"refund_id":    string(ref.ID),
+			"provider_ref": rec.ProviderRef,
+		})
+		if err != nil {
+			return true, err
+		}
+		if updated {
+			if err := w.store.UpdateRefundInstruction(persistCtx, inst.CancellationID, "COMPLETED", doneTime, "", doneTime); err != nil {
+				return true, err
+			}
+			w.metrics.Inc("refunds_confirmed_total")
+		}
+		return true, nil
+
+	default:
+		// Fail closed on unexpected provider refund status instead of assuming CONFIRMED.
+		return true, w.escalateRefund(persistCtx, ref, inst.CancellationID, "provider_unexpected_status",
+			fmt.Sprintf("unexpected provider refund status %q", rec.Status),
+			map[string]any{"provider_ref": rec.ProviderRef, "provider_status": rec.Status}, doneTime)
 	}
-	if err := w.store.UpdateRefundInstruction(persistCtx, inst.CancellationID, "COMPLETED", doneTime, "", doneTime); err != nil {
-		return true, err
-	}
-	if updated {
-		w.metrics.Inc("refunds_confirmed_total")
-	}
-	return true, nil
 }
 
 func (w *RefundWorker) escalateRefund(ctx context.Context, ref Refund, cancellationID, taskReason, msg string, details map[string]any, now time.Time) error {
@@ -355,7 +364,8 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 	}
 	var res RefundReconcileResult
 	now := s.clock.Now()
-	reconcilable := []RefundStatus{RefundStatusSubmitted, RefundStatusAmbiguous, RefundStatusNeedsReconciliation}
+	reconcilable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous, RefundStatusNeedsReconciliation}
+	escalatable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous}
 
 	for _, ref := range list {
 		res.Checked++
@@ -379,12 +389,12 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 				if err != nil {
 					return res, err
 				}
-				if ref.CancellationID != "" {
-					if err := s.store.UpdateRefundInstruction(ctx, ref.CancellationID, "COMPLETED", t, "", t); err != nil {
-						return res, err
-					}
-				}
 				if updated {
+					if ref.CancellationID != "" {
+						if err := s.store.UpdateRefundInstruction(ctx, ref.CancellationID, "COMPLETED", t, "", t); err != nil {
+							return res, err
+						}
+					}
 					res.Confirmed++
 					s.metrics.Inc("refunds_confirmed_total")
 				}
@@ -394,12 +404,38 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 				ref.Status = RefundStatusNeedsReconciliation
 				ref.LastError = "provider lookup amount/currency mismatch"
 				ref.UpdatedAt = now
-				if _, err := s.store.UpdateRefundGuarded(ctx, ref, reconcilable, "refund.reconcile_mismatch", map[string]any{"refund_id": string(ref.ID)}); err != nil {
+				updated, err := s.store.UpdateRefundGuarded(ctx, ref, escalatable, "refund.reconcile_mismatch", map[string]any{"refund_id": string(ref.ID)})
+				if err != nil {
 					return res, err
 				}
-				if _, err := s.store.CreateReconciliationTask(ctx, ref.TenantID, ref.ID, "provider_amount_mismatch", map[string]any{
-					"provider_amount": rec.AmountMinor,
-					"recorded_amount": ref.AmountMinor,
+				if updated {
+					if _, err := s.store.CreateReconciliationTask(ctx, ref.TenantID, ref.ID, "provider_amount_mismatch", map[string]any{
+						"provider_amount": rec.AmountMinor,
+						"recorded_amount": ref.AmountMinor,
+					}, now); err != nil {
+						return res, err
+					}
+					if ref.CancellationID != "" {
+						if err := s.store.UpdateRefundInstruction(ctx, ref.CancellationID, "NEEDS_RECONCILIATION", now, ref.LastError, now); err != nil {
+							return res, err
+						}
+					}
+					res.Escalated++
+				}
+			}
+			continue
+		}
+		if len(matches) > 1 {
+			ref.Status = RefundStatusNeedsReconciliation
+			ref.LastError = "multiple provider refund transfers found"
+			ref.UpdatedAt = now
+			updated, err := s.store.UpdateRefundGuarded(ctx, ref, escalatable, "refund.reconcile_duplicates", map[string]any{"match_count": len(matches)})
+			if err != nil {
+				return res, err
+			}
+			if updated {
+				if _, err := s.store.CreateReconciliationTask(ctx, ref.TenantID, ref.ID, "provider_duplicate_transfers", map[string]any{
+					"match_count": len(matches),
 				}, now); err != nil {
 					return res, err
 				}
@@ -412,19 +448,38 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 			}
 			continue
 		}
-		if len(matches) > 1 {
+		// len(matches) == 0: escalate if replay window expired or SUBMITTED transfer is missing at provider.
+		expired := ref.SubmittedAt != nil && now.Sub(*ref.SubmittedAt) >= safeReplayMargin
+		orphanedSubmitted := ref.Status == RefundStatusSubmitted
+		if expired || orphanedSubmitted {
+			reason := "replay_window_expired"
+			if orphanedSubmitted && !expired {
+				reason = "submitted_refund_missing_at_provider"
+			}
 			ref.Status = RefundStatusNeedsReconciliation
-			ref.LastError = "multiple provider refund transfers found"
+			ref.LastError = "reconciler found 0 provider matches; manual reconciliation required"
 			ref.UpdatedAt = now
-			if _, err := s.store.UpdateRefundGuarded(ctx, ref, reconcilable, "refund.reconcile_duplicates", map[string]any{"match_count": len(matches)}); err != nil {
+			updated, err := s.store.UpdateRefundGuarded(ctx, ref, escalatable, "refund.reconcile_missing", map[string]any{
+				"refund_id": string(ref.ID),
+				"reason":    reason,
+			})
+			if err != nil {
 				return res, err
 			}
-			if _, err := s.store.CreateReconciliationTask(ctx, ref.TenantID, ref.ID, "provider_duplicate_transfers", map[string]any{
-				"match_count": len(matches),
-			}, now); err != nil {
-				return res, err
+			if updated {
+				if _, err := s.store.CreateReconciliationTask(ctx, ref.TenantID, ref.ID, reason, map[string]any{
+					"provider_refund_key": ref.ProviderRefundKey,
+					"submitted_at":        ref.SubmittedAt,
+				}, now); err != nil {
+					return res, err
+				}
+				if ref.CancellationID != "" {
+					if err := s.store.UpdateRefundInstruction(ctx, ref.CancellationID, "NEEDS_RECONCILIATION", now, ref.LastError, now); err != nil {
+						return res, err
+					}
+				}
+				res.Escalated++
 			}
-			res.Escalated++
 		}
 	}
 	return res, nil

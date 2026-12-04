@@ -229,6 +229,12 @@ func TestDatabaseRoleBoundaryEnforcement(t *testing.T) {
 
 	_, err = pools.Payments.Exec(ctx, `UPDATE orders.refund_instructions SET amount_minor = 999999`)
 	assertInsufficientPrivilege(t, "payments_role UPDATE amount_minor on orders.refund_instructions", err)
+
+	_, err = pools.Payments.Exec(ctx, `DELETE FROM orders.refund_instructions`)
+	assertInsufficientPrivilege(t, "payments_role DELETE orders.refund_instructions", err)
+
+	_, err = pools.Payments.Exec(ctx, `SELECT count(*) FROM orders.audit_events`)
+	assertInsufficientPrivilege(t, "payments_role SELECT orders.audit_events", err)
 }
 
 func TestProtectedWorkflowSecurityGuardrails(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -78,9 +79,12 @@ func main() {
 		},
 	)
 
-	// Start background Payments outbox refund worker.
+	// Start background Payments outbox refund worker and wait for graceful exit before closing DB pools.
 	worker := payments.NewRefundWorker(payStore, sim, clock, logger, metrics)
+	var workerWG sync.WaitGroup
+	workerWG.Add(1)
 	go func() {
+		defer workerWG.Done()
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -94,6 +98,7 @@ func main() {
 			}
 		}
 	}()
+	defer workerWG.Wait()
 
 	srv := &http.Server{
 		Addr:              ":8080",

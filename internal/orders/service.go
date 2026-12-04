@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/alpercandemir/reflexive-showcase/internal/domain"
 	"github.com/alpercandemir/reflexive-showcase/internal/platform"
@@ -160,7 +161,7 @@ func (s *Service) CancelOrder(ctx context.Context, in CancelOrderInput) (CancelO
 	if err != nil {
 		return CancelOrderResult{}, err
 	}
-	reason := in.Reason
+	reason := strings.TrimSpace(in.Reason)
 	if reason == "" {
 		reason = "customer_requested_before_dispatch"
 	}
@@ -196,6 +197,10 @@ func (s *Service) CountRefundInstructions(ctx context.Context, tenantID domain.T
 
 func (s *Service) SetBeforeCancelCommitHook(fn func()) {
 	s.store.SetBeforeCancelCommitHook(fn)
+}
+
+func (s *Service) SetBeforeDispatchCommitHook(fn func()) {
+	s.store.SetBeforeDispatchCommitHook(fn)
 }
 
 func (s *Service) AuditEvents(ctx context.Context, tenantID domain.TenantID, id domain.OrderID) ([]string, error) {

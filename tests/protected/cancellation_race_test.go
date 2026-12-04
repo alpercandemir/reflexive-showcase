@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,19 +43,27 @@ func createPaidOrder(t *testing.T, env *protectedEnv, ctx context.Context, tenan
 }
 
 // Protected Concurrency Race Check (Acceptance Cases #1 & #2):
-// Verifies both race orderings between CancelOrder and DispatchOrder.
+// Proves genuine PostgreSQL FOR UPDATE lock contention in both orderings AND under unhooked parallel load.
 func TestInvariantCancelVsDispatchBothRaceOrderings(t *testing.T) {
-	t.Run("dispatch_commits_before_cancel_refuses_cancel_and_emits_zero_refunds", func(t *testing.T) {
+	t.Run("dispatch_holds_lock_blocks_concurrent_cancel_and_emits_zero_refunds", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_race_disp_wins")
 		ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 4999, "race1")
 
-		enteredCancel := make(chan struct{})
-		dispatchDone := make(chan struct{})
-		env.orderSvc.SetBeforeCancelCommitHook(func() {
-			close(enteredCancel)
-			<-dispatchDone
+		dispatchLocked := make(chan struct{})
+		releaseDispatch := make(chan struct{})
+		env.orderSvc.SetBeforeDispatchCommitHook(func() {
+			close(dispatchLocked)
+			<-releaseDispatch
 		})
+
+		dispErrCh := make(chan error, 1)
+		go func() {
+			_, err := env.orderSvc.DispatchOrder(ctx, "tenant_acme", ord.ID)
+			dispErrCh <- err
+		}()
+
+		<-dispatchLocked // Dispatch now holds FOR UPDATE on orders.orders
 
 		cancelErrCh := make(chan error, 1)
 		go func() {
@@ -64,16 +73,20 @@ func TestInvariantCancelVsDispatchBothRaceOrderings(t *testing.T) {
 			cancelErrCh <- err
 		}()
 
-		<-enteredCancel
-		dispOrd, err := env.orderSvc.DispatchOrder(ctx, "tenant_acme", ord.ID)
-		if err != nil || dispOrd.Status != orders.StatusDispatched {
-			t.Fatalf("dispatch failed: %+v err=%v", dispOrd, err)
+		// Verify CancelOrder is genuinely blocked on the row lock while Dispatch holds FOR UPDATE.
+		select {
+		case err := <-cancelErrCh:
+			t.Fatalf("CancelOrder completed before Dispatch released FOR UPDATE lock! err=%v", err)
+		case <-time.After(60 * time.Millisecond):
 		}
-		close(dispatchDone)
 
+		close(releaseDispatch)
+		if err := <-dispErrCh; err != nil {
+			t.Fatalf("dispatch failed: %v", err)
+		}
 		cancelErr := <-cancelErrCh
 		if !errors.Is(cancelErr, domain.ErrInvalidTransition) {
-			t.Fatalf("expected ErrInvalidTransition when dispatch committed first, got %v", cancelErr)
+			t.Fatalf("expected ErrInvalidTransition after Dispatch committed, got %v", cancelErr)
 		}
 
 		finalOrd, err := env.orderSvc.GetOrder(ctx, "tenant_acme", ord.ID)
@@ -93,18 +106,46 @@ func TestInvariantCancelVsDispatchBothRaceOrderings(t *testing.T) {
 		}
 	})
 
-	t.Run("cancel_commits_before_dispatch_refuses_dispatch_and_emits_one_refund", func(t *testing.T) {
+	t.Run("cancel_holds_lock_blocks_concurrent_dispatch_and_emits_one_refund", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_race_cancel_wins")
 		ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 4999, "race2")
 
-		cancelRes, err := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{
-			TenantID: "tenant_acme", CustomerID: "cust_alice", OrderID: ord.ID,
+		cancelLocked := make(chan struct{})
+		releaseCancel := make(chan struct{})
+		env.orderSvc.SetBeforeCancelCommitHook(func() {
+			close(cancelLocked)
+			<-releaseCancel
 		})
-		if err != nil || cancelRes.Order.Status != orders.StatusCancelled {
-			t.Fatalf("cancel failed: %+v err=%v", cancelRes, err)
+
+		cancelErrCh := make(chan error, 1)
+		go func() {
+			_, err := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{
+				TenantID: "tenant_acme", CustomerID: "cust_alice", OrderID: ord.ID,
+			})
+			cancelErrCh <- err
+		}()
+
+		<-cancelLocked // Cancel now holds FOR UPDATE on orders.orders
+
+		dispErrCh := make(chan error, 1)
+		go func() {
+			_, err := env.orderSvc.DispatchOrder(ctx, "tenant_acme", ord.ID)
+			dispErrCh <- err
+		}()
+
+		// Verify DispatchOrder is genuinely blocked while Cancel holds FOR UPDATE.
+		select {
+		case err := <-dispErrCh:
+			t.Fatalf("DispatchOrder completed before Cancel released FOR UPDATE lock! err=%v", err)
+		case <-time.After(60 * time.Millisecond):
 		}
-		if _, err := env.orderSvc.DispatchOrder(ctx, "tenant_acme", ord.ID); !errors.Is(err, domain.ErrInvalidTransition) {
+
+		close(releaseCancel)
+		if err := <-cancelErrCh; err != nil {
+			t.Fatalf("cancel failed: %v", err)
+		}
+		if err := <-dispErrCh; !errors.Is(err, domain.ErrInvalidTransition) {
 			t.Fatalf("expected ErrInvalidTransition dispatching cancelled order, got %v", err)
 		}
 
@@ -120,9 +161,62 @@ func TestInvariantCancelVsDispatchBothRaceOrderings(t *testing.T) {
 			t.Fatalf("expected exactly 1 provider refund, got %d", env.sim.TransferCount(provider.OpRefund))
 		}
 	})
+
+	t.Run("parallel_unhooked_cancel_vs_dispatch_storm_never_violates_exclusion", func(t *testing.T) {
+		env := newProtectedEnv(t)
+		ctx := domain.WithCorrelationID(context.Background(), "corr_race_storm")
+		const n = 10
+		expectedRefunds := 0
+
+		for i := 0; i < n; i++ {
+			ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 1000+int64(i), fmt.Sprintf("storm_%d", i))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var cErr, dErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, cErr = env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{
+					TenantID: "tenant_acme", CustomerID: "cust_alice", OrderID: ord.ID,
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, dErr = env.orderSvc.DispatchOrder(ctx, "tenant_acme", ord.ID)
+			}()
+			close(start)
+			wg.Wait()
+
+			if (cErr == nil) == (dErr == nil) {
+				t.Fatalf("order %d: expected mutually exclusive outcome, got cancelErr=%v dispatchErr=%v", i, cErr, dErr)
+			}
+			got, _ := env.orderSvc.GetOrder(ctx, "tenant_acme", ord.ID)
+			instCount, _ := env.orderSvc.CountRefundInstructions(ctx, "tenant_acme", ord.ID)
+			if got.Status == orders.StatusDispatched && instCount != 0 {
+				t.Fatalf("order %d: DISPATCHED yet has %d refund instructions", i, instCount)
+			}
+			if got.Status == orders.StatusCancelled {
+				if instCount != 1 {
+					t.Fatalf("order %d: CANCELLED yet has %d refund instructions", i, instCount)
+				}
+				expectedRefunds++
+			}
+		}
+
+		worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
+		if _, err := worker.DrainPending(ctx, 30); err != nil {
+			t.Fatalf("drain storm: %v", err)
+		}
+		if env.sim.TransferCount(provider.OpRefund) != expectedRefunds {
+			t.Fatalf("expected %d total provider refunds, got %d", expectedRefunds, env.sim.TransferCount(provider.OpRefund))
+		}
+	})
 }
 
-// Acceptance Case #3: Concurrent duplicate cancel clicks return 200 OK with the exact same RefundID.
+// Acceptance Case #3: Concurrent duplicate cancel clicks return 200 OK with the exact same RefundID
+// and produce at most 1 provider refund transfer.
 func TestInvariantConcurrentDuplicateCancelsIdempotent(t *testing.T) {
 	env := newProtectedEnv(t)
 	ctx := domain.WithCorrelationID(context.Background(), "corr_dup_cancel")
@@ -168,6 +262,14 @@ func TestInvariantConcurrentDuplicateCancelsIdempotent(t *testing.T) {
 	if instCount != 1 {
 		t.Fatalf("expected 1 refund instruction, got %d", instCount)
 	}
+
+	worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
+	if _, err := worker.DrainPending(ctx, 5); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if env.sim.TransferCount(provider.OpRefund) != 1 {
+		t.Fatalf("expected 1 provider refund transfer, got %d", env.sim.TransferCount(provider.OpRefund))
+	}
 }
 
 // Acceptance Case #4 & Feature Flag Gate:
@@ -203,13 +305,19 @@ func TestInvariantCancelAuthorizationEligibilityAndFeatureFlag(t *testing.T) {
 		t.Fatalf("missing X-Customer-ID want 400, got %d", resp.StatusCode)
 	}
 
-	// Cross-tenant cancel -> 404
+	// Cross-tenant cancel & refunds read -> 404
 	resp, _ = env.req(t, http.MethodPost, "/v1/orders/"+string(paid.ID)+"/cancel", map[string]string{
 		"X-Tenant-ID":   "tenant_other",
 		"X-Customer-ID": "cust_alice",
 	}, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cross-tenant cancel want 404, got %d", resp.StatusCode)
+	}
+	resp, _ = env.req(t, http.MethodGet, "/v1/orders/"+string(paid.ID)+"/refunds", map[string]string{
+		"X-Tenant-ID": "tenant_other",
+	}, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-tenant GET refunds want 404, got %d", resp.StatusCode)
 	}
 
 	// Wrong customer within same tenant -> 403
@@ -219,6 +327,13 @@ func TestInvariantCancelAuthorizationEligibilityAndFeatureFlag(t *testing.T) {
 	}, nil)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("wrong-customer cancel want 403, got %d", resp.StatusCode)
+	}
+	resp, _ = env.req(t, http.MethodGet, "/v1/orders/"+string(paid.ID)+"/refunds", map[string]string{
+		"X-Tenant-ID":   "tenant_acme",
+		"X-Customer-ID": "cust_bob",
+	}, nil)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong-customer GET refunds want 403, got %d", resp.StatusCode)
 	}
 
 	// Unpaid CREATED order -> 409
@@ -231,12 +346,12 @@ func TestInvariantCancelAuthorizationEligibilityAndFeatureFlag(t *testing.T) {
 	}
 }
 
-// Acceptance Cases #5, #6, #7 & Webhook-Before-Reply Race:
-func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
+// Acceptance Cases #5, #6, #7, Reconciliation & Webhook-Before-Reply Race:
+func TestInvariantRefundCrashTimeoutExpiryReconcileAndWebhookRace(t *testing.T) {
 	t.Run("timeout_after_commit_within_24h_replays_once_and_confirms", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_timeout_replay")
-		ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 4000, "to24")
+		ord, pay := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 4000, "to24")
 
 		cancelRes, err := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{
 			TenantID: "tenant_acme", CustomerID: "cust_alice", OrderID: ord.ID,
@@ -258,7 +373,6 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 		if env.sim.TransferCount(provider.OpRefund) != 1 {
 			t.Fatalf("expected 1 committed transfer before dropped reply, got %d", env.sim.TransferCount(provider.OpRefund))
 		}
-		// Advance 2m -> retry via lookup confirms without creating a 2nd provider transfer.
 		env.clock.Advance(2 * time.Minute)
 		if _, err := worker.DrainPending(ctx, 5); err != nil {
 			t.Fatalf("attempt 2: %v", err)
@@ -270,16 +384,32 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 		if len(refunds) != 1 || refunds[0].Status != payments.RefundStatusConfirmed {
 			t.Fatalf("expected 1 CONFIRMED refund, got %+v", refunds)
 		}
+		// Verify correlation_id propagated from outbox into payments.audit_events!
+		audits, err := env.paymentSvc.AuditEvents(ctx, "tenant_acme", pay.ID)
+		if err != nil {
+			t.Fatalf("audit events: %v", err)
+		}
+		foundRefundCorr := false
+		for _, a := range audits {
+			if a.EventType == "refund.reconciled_confirmed" && a.CorrelationID == "corr_timeout_replay" {
+				foundRefundCorr = true
+			}
+		}
+		if !foundRefundCorr {
+			t.Fatalf("expected refund.reconciled_confirmed audit with corr_timeout_replay, got %+v", audits)
+		}
 	})
 
-	t.Run("post_24h_expiry_lookup_confirms_committed_or_escalates_absent_without_resending", func(t *testing.T) {
+	t.Run("post_24h_expiry_and_reconciler_idempotency", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_expiry_both")
 		ordCommitted, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_1", 5100, "exp_ok")
 		ordAbsent, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_2", 5200, "exp_miss")
+		ordReconcile, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_3", 5300, "exp_rec")
 
 		c1, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_1", OrderID: ordCommitted.ID})
 		c2, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_2", OrderID: ordAbsent.ID})
+		c3, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_3", OrderID: ordReconcile.ID})
 
 		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c1.RefundInstruction.RefundID), provider.FaultRule{
 			Mode: provider.FaultTimeoutAfterCommit, RemainingFailures: 1, SuppressWebhook: true,
@@ -287,15 +417,34 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c2.RefundInstruction.RefundID), provider.FaultRule{
 			Mode: provider.FaultTimeoutBeforeCommit, RemainingFailures: 1, SuppressWebhook: true,
 		})
+		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c3.RefundInstruction.RefundID), provider.FaultRule{
+			Mode: provider.FaultTimeoutBeforeCommit, RemainingFailures: 1, SuppressWebhook: true,
+		})
 
 		worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
 		_, _ = worker.DrainPending(ctx, 5)
 		if env.sim.TransferCount(provider.OpRefund) != 1 {
-			t.Fatalf("expected 1 transfer total (c1 committed, c2 absent), got %d", env.sim.TransferCount(provider.OpRefund))
+			t.Fatalf("expected 1 transfer total, got %d", env.sim.TransferCount(provider.OpRefund))
 		}
 
 		// Jump 25h past replay expiry!
 		env.clock.Advance(25 * time.Hour)
+
+		// Run ReconcileUnconfirmedRefunds BEFORE worker drains: should confirm c1 and escalate c2 & c3!
+		recRes, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+		if err != nil {
+			t.Fatalf("reconcile refunds: %v", err)
+		}
+		if recRes.Confirmed != 1 || recRes.Escalated != 2 {
+			t.Fatalf("expected 1 confirmed & 2 escalated, got %+v", recRes)
+		}
+		// Repeated reconciler pass must be idempotent (0 newly escalated)
+		recRes2, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+		if err != nil || recRes2.Escalated != 0 {
+			t.Fatalf("expected 0 re-escalations on idempotent reconcile pass, got %+v err=%v", recRes2, err)
+		}
+
+		// Worker draining after expiry must NOT resubmit provider.Refund!
 		if _, err := worker.DrainPending(ctx, 10); err != nil {
 			t.Fatalf("post-expiry drain: %v", err)
 		}
@@ -303,20 +452,16 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 			t.Fatalf("post-expiry worker MUST NOT resubmit provider.Refund! transfers=%d", env.sim.TransferCount(provider.OpRefund))
 		}
 
-		r1, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ordCommitted.ID)
-		r2, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ordAbsent.ID)
-		if len(r1) != 1 || r1[0].Status != payments.RefundStatusConfirmed {
-			t.Fatalf("c1 should confirm via lookup after 25h, got %+v", r1)
-		}
-		if len(r2) != 1 || r2[0].Status != payments.RefundStatusNeedsReconciliation {
-			t.Fatalf("c2 should escalate to NEEDS_RECONCILIATION after 25h, got %+v", r2)
+		tasks, err := env.paymentSvc.ListOpenReconciliationTasks(ctx, "tenant_acme")
+		if err != nil || len(tasks) != 2 {
+			t.Fatalf("expected 2 deduplicated open reconciliation tasks, got %+v (err=%v)", tasks, err)
 		}
 	})
 
-	t.Run("webhook_before_worker_reply_is_not_clobbered_by_timeout", func(t *testing.T) {
+	t.Run("webhook_before_worker_reply_and_webhook_mismatch_audit", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_wh_race")
-		ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 6000, "whrace")
+		ord, pay := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 6000, "whrace")
 
 		c, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_alice", OrderID: ord.ID})
 		provKey := payments.ProviderRefundKey("tenant_acme", c.RefundInstruction.RefundID)
@@ -327,7 +472,6 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 		})
 
 		worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
-		// Deliver refund.confirmed webhook BEFORE worker persists its timeout error!
 		worker.SetAfterProviderBeforeWriteHook(func() {
 			for _, wh := range env.sim.PopDueWebhooks() {
 				if wh.EventType == "refund.confirmed" {
@@ -350,14 +494,48 @@ func TestInvariantRefundCrashTimeoutExpiryAndWebhookRace(t *testing.T) {
 		if len(refunds) != 1 || refunds[0].Status != payments.RefundStatusConfirmed || refunds[0].ProviderRefundRef == "" {
 			t.Fatalf("worker timeout clobbered webhook-CONFIRMED refund: %+v", refunds)
 		}
+
+		// Conflicting-amount webhook arriving AFTER CONFIRMED must open refund_webhook_mismatch & audit event,
+		// while preserving the confirmed refund record intact!
+		if _, err := env.paymentSvc.HandleWebhook(ctx, payments.WebhookInput{
+			EventID:        "evt_mismatch_after_confirmed",
+			EventType:      "refund.confirmed",
+			ProviderRef:    refunds[0].ProviderRefundRef,
+			IdempotencyKey: provKey,
+			AmountMinor:    1234, // conflicts with 6000!
+			Currency:       "USD",
+		}); err != nil {
+			t.Fatalf("mismatch webhook: %v", err)
+		}
+		tasks, _ := env.paymentSvc.ListOpenReconciliationTasks(ctx, "tenant_acme")
+		foundMismatch := false
+		for _, task := range tasks {
+			if task.Reason == "refund_webhook_mismatch" {
+				foundMismatch = true
+			}
+		}
+		if !foundMismatch {
+			t.Fatalf("expected refund_webhook_mismatch task on conflicting webhook after CONFIRMED, got %+v", tasks)
+		}
+		audits, _ := env.paymentSvc.AuditEvents(ctx, "tenant_acme", pay.ID)
+		foundAudit := false
+		for _, a := range audits {
+			if a.EventType == "refund.webhook_mismatch" {
+				foundAudit = true
+			}
+		}
+		if !foundAudit {
+			t.Fatalf("expected refund.webhook_mismatch audit event, got %+v", audits)
+		}
 	})
 }
 
 // Invariant #4: Total refunded amount can never exceed captured_amount_minor,
-// and frozen refund-request contract example satisfies schema required fields.
+// and BOTH static example and live POST /v1/orders/{id}/cancel refund_instruction conform to schema.
 func TestInvariantRefundCeilingAndOutboxContract(t *testing.T) {
 	env := newProtectedEnv(t)
 	ctx := domain.WithCorrelationID(context.Background(), "corr_ceiling")
+	env.flags.AllowCohort("ORDER_CANCELLATION_ENABLED", "tenant_acme")
 	ord, pay := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 3000, "ceil")
 
 	_, created, err := env.paymentSvc.EnsureRefundRecordForTest(ctx, payments.Refund{
@@ -395,7 +573,7 @@ func TestInvariantRefundCeilingAndOutboxContract(t *testing.T) {
 		t.Fatalf("expected ErrConflict exceeding captured amount ceiling, got %v", err)
 	}
 
-	// Verify frozen refund-request contract example conforms to schema required_fields.
+	// Verify frozen refund-request contract against both example.json and live HTTP cancel output.
 	root, _ := platform.FindRepoRoot()
 	schemaRaw, err := os.ReadFile(filepath.Join(root, "contracts", "refund-request", "schema.json"))
 	if err != nil {
@@ -412,4 +590,20 @@ func TestInvariantRefundCeilingAndOutboxContract(t *testing.T) {
 		t.Fatalf("parse schema: %v", err)
 	}
 	assertFieldsPresent(t, exampleRaw, schema.RequiredFields)
+
+	ordLive, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_alice", 1800, "live_contract")
+	resp, raw := env.req(t, http.MethodPost, "/v1/orders/"+string(ordLive.ID)+"/cancel", map[string]string{
+		"X-Tenant-ID":   "tenant_acme",
+		"X-Customer-ID": "cust_alice",
+	}, map[string]any{"reason": "contract_check"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("live cancel want 200, got %d (%s)", resp.StatusCode, raw)
+	}
+	var liveResp struct {
+		RefundInstruction json.RawMessage `json:"refund_instruction"`
+	}
+	if err := json.Unmarshal(raw, &liveResp); err != nil {
+		t.Fatalf("unmarshal live cancel: %v", err)
+	}
+	assertFieldsPresent(t, liveResp.RefundInstruction, schema.RequiredFields)
 }

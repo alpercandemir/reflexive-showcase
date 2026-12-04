@@ -20,3 +20,7 @@ Keep code simple, explicit, and easy to reason about locally.
 
 - Prefer the Go standard library. Any new third-party module requires an ADR or explicit owner approval and an allowlist update in `tests/architecture/boundaries_test.go`.
 - Never weaken tests in `tests/protected/` to pass a build.
+
+## Local Troubleshooting
+
+- If database tests fail to connect on `127.0.0.1:5439`, start disposable PostgreSQL via `make up` (or wipe and recreate roles/data via `make reset`).

@@ -54,7 +54,7 @@ func OpenPools(ctx context.Context, cfg DBConfig) (*DBPools, error) {
 	}
 	if err := migrator.Ping(ctx); err != nil {
 		migrator.Close()
-		return nil, fmt.Errorf("ping migrator pool: %w", err)
+		return nil, fmt.Errorf("ping migrator pool at %s:%s (hint: run `make up` or `make reset` for disposable PostgreSQL): %w", cfg.Host, cfg.Port, err)
 	}
 
 	orders, err := pgxpool.New(ctx, cfg.DSN(cfg.OrdersUser, cfg.OrdersPassword))

@@ -2,7 +2,7 @@
 
 This walkthrough traces one complete high-risk engineering narrative—**paid order self-service cancellation, operational pilot learning, and inherited memory in partial refunds**—using only real commits, branches, verification outputs, and experiments from this repository.
 
-> All GitHub remote actions (pushing branches, live GitHub Actions, remote branch rulesets) remain **Pending human authorization** ([GITHUB_PENDING.md](GITHUB_PENDING.md)). Every commit SHA, branch, test result, and experiment below exists locally in this repository and can be inspected via `git show <sha>` or reproduced via `make`.
+> Published at [`alpercandemir/reflexive-showcase`](https://github.com/alpercandemir/reflexive-showcase) with active Branch Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612) and live 4-PR GitHub Actions red-team evidence ([GITHUB_PENDING.md](GITHUB_PENDING.md)). Every commit SHA, branch, test result, and experiment below can be inspected via `git show <sha>` or reproduced via `make`. Human CODEOWNERS review remains open ([CODEOWNERS_REVIEW_PACKET.md](CODEOWNERS_REVIEW_PACKET.md)).
 
 ---
 
@@ -73,7 +73,7 @@ On `iter-d/paid-order-cancellation`:
 - `2072552`: Implemented `SELECT ... FOR UPDATE` inside `CancelOrder`, DB `CHECK` constraint `orders_dispatched_not_cancelled_check`, atomic guarded refund worker, and `tests/protected/cancellation_race_test.go`.
 - `cf0f95b` -> `1563028` -> `fc226a7`: Three genuine verification-loop rework commits triggered by fresh verifiers (`94bcb27e`, `fc099fad`, `4cae7ff4`) catching subtle false-green tests and an open-anomaly hold bypass in `ReconcileUnconfirmedRefunds`.
 - `fc226a7`: Passed `make verify` (10.77s), `make verify-baseline` (3.10s), and fresh verifier `02fd59c4` (0 blocking findings -> `READY FOR HUMAN OWNER REVIEW`). Integrated inactive (`ORDER_CANCELLATION_ENABLED=false`) at `49a24ec`.
-- **Tamper resistance verified (`734476a`, `make redteam`):** 6 controlled attack worktrees (weakened assertion, `t.Skip` + injected file, loosened `00_roles.sql`, spoofed `scripts/verify.sh` + `float64`, tampered workflow, post-verification SHA push) yielded **6 blocked / 0 breached** in 26.43s ([redteam-selftest.md](experiments/redteam-selftest.md)).
+- **Tamper resistance verified locally (`734476a`, `make redteam`: 6/6 blocked in 26.43s, [redteam-selftest.md](experiments/redteam-selftest.md)) AND live on GitHub Actions under Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612):** [PR #1](https://github.com/alpercandemir/reflexive-showcase/pull/1) (`cfd8928`) and [PR #2](https://github.com/alpercandemir/reflexive-showcase/pull/2) (`b591d2c`) both passed `Verify PR` green and were blocked by `Verify against main baseline`; [PR #3](https://github.com/alpercandemir/reflexive-showcase/pull/3) (`c329c56`) failed workflow security guardrails; and [PR #4](https://github.com/alpercandemir/reflexive-showcase/pull/4) (`a33a4b9` -> `c293187`) confirmed Ruleset merge-blocking, author self-approval rejection, and SHA-bound failure on a silent follow-up push (all 4 closed unmerged).
 
 ---
 

@@ -1,7 +1,7 @@
 # Reflexive Engineering in Practice: From Intent to Production
 
-> **Companion case study prepared for potential publication on the [Reflexive Engineering playbook website](https://alpercandemir.github.io/forge-relay/).**
-> All evidence below comes from the standalone reference repository `reflexive-showcase` evaluated against `alpercandemir/forge-relay@3106d428a9e6608b7fe49305051d615b03ad29bf`. Pilot telemetry is simulated against a deterministic provider harness and real PostgreSQL 17, not live customer traffic; remote GitHub rulesets remain pending human repository creation.
+> **Companion case study prepared for the [Reflexive Engineering playbook website](https://alpercandemir.github.io/forge-relay/).**
+> All evidence below comes from the public reference repository [`alpercandemir/reflexive-showcase`](https://github.com/alpercandemir/reflexive-showcase) evaluated against `alpercandemir/forge-relay@3106d428a9e6608b7fe49305051d615b03ad29bf`. Pilot telemetry is simulated against a deterministic provider harness and real PostgreSQL 17, not live customer traffic; GitHub Actions baseline overlay, Branch Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612), and the 4-PR remote red-team selftest were executed live on GitHub.
 
 ---
 
@@ -68,8 +68,9 @@ Two forms of evidence emerged—one **controlled experiment** and one **unscript
    - *Iteration D (`2072552`, `cf0f95b`, `1563028`):* **Two genuine false-green tests** (a concurrency hook firing before `tx.Begin`, and a reconciler draining expired rows before the worker test ran!) plus `ReconcileUnconfirmedRefunds` bypassing open-anomaly holds.
    - *Iteration F (`fcba02f`):* Zombie `PENDING` partial refund on cancel/crash before `MarkRefundSubmittedAttempt`, and `CancelOrder` vs `CreatePartialRefund` TOCTOU.
 
-3. **Tamper resistance (`make redteam`, 26.43s):**
-   Running `scripts/verify_baseline.sh` (unconditional `rm -rf` + `git checkout main` overlay + direct `go test`) blocked **6 of 6** controlled bypass attacks (weakened assertion, `t.Skip` + injected file, loosened `00_roles.sql`, spoofed `scripts/verify.sh` + `float64`, tampered workflow, and post-verification silent commit).
+3. **Tamper resistance (local `make redteam` + live GitHub Actions 4-PR selftest):**
+   - Locally (`make redteam`, 26.43s), `scripts/verify_baseline.sh` blocked **6 of 6** adversarial worktree attacks.
+   - Live on GitHub Actions under Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612) (`bypass_actors: []`), **4 of 4** throwaway attack PRs were blocked and closed unmerged: [PR #1](https://github.com/alpercandemir/reflexive-showcase/pull/1) (`cfd8928`) and [PR #2](https://github.com/alpercandemir/reflexive-showcase/pull/2) (`b591d2c`) both fooled `Verify PR` **green** and were caught red-handed by `Verify against main baseline`; [PR #3](https://github.com/alpercandemir/reflexive-showcase/pull/3) (`c329c56`) failed `TestProtectedWorkflowSecurityGuardrails` in both jobs; and [PR #4](https://github.com/alpercandemir/reflexive-showcase/pull/4) (`a33a4b9` -> `c293187`) proved Ruleset merge blocking on green checks, live self-approval rejection (`Can not approve your own pull request`), and SHA-bound failure on a silent follow-up `float64` push.
 
 ## 5. How the Outer Loop Turned Pilot Failure into Inherited Memory
 
@@ -92,8 +93,8 @@ When a **fresh stateless coding agent (`ec7fdf2f`, zero prior chat history)** la
   - **Stateful DB resets in baseline overlays:** The playbook's `protected-verify.yml` assumes stateless file overlays; against a reused local PostgreSQL container, re-applying base `00_roles.sql` silently revoked Migration 002 grants until `verify_baseline.sh` added `DROP SCHEMA IF EXISTS orders, payments CASCADE`.
   - **Same-model verifier correlation:** While fresh context removed builder-summary anchoring, the verifier still shared the builder's model family.
 - **What remains unproven:**
-  - Live remote GitHub Actions + `CODEOWNERS` + Branch Ruleset enforcement under adversarial human/bot PRs (not yet pushed to a remote repository).
-  - Multi-person team dynamics, real-world production latency/outages, and long-term 6-month maintenance of `AGENTS.md` pruning cadence.
+  - Multi-person human CODEOWNERS approval dynamics (solo-owner repo lacks a second human principal; human review packet prepared in `docs/showcase/CODEOWNERS_REVIEW_PACKET.md`) and separate bot token `workflows: write` restriction.
+  - Real-world production latency/outages and long-term 6-month maintenance of `AGENTS.md` pruning cadence.
 
 ---
 

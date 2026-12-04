@@ -111,7 +111,7 @@ flowchart TD
     end
     subgraph Independent["Independent Evaluation (Fresh Context)"]
         Verif["Fresh Verifier Session<br/>(intent + diff + raw logs; builder summary withheld)"]
-        Human["Human Owner / CODEOWNERS / Release Lead<br/>(Remote GitHub ruleset pending)"]
+        Human["Human Owner / CODEOWNERS / Release Lead<br/>(Ruleset #28753612 active; human review open)"]
     end
     Code --> PrCheck
     Code --> Protected
@@ -138,8 +138,8 @@ flowchart LR
 | Direct dependency allowlist (`pgx/v5` only) | [boundaries_test.go](tests/architecture/boundaries_test.go) | Mechanically enforced (`go.mod` check) |
 | DB schema ownership (`orders_role` vs `payments_role`) | [00_roles.sql](db/init/00_roles.sql), [boundaries_test.go](tests/architecture/boundaries_test.go) | Mechanically enforced (live PostgreSQL `42501`) |
 | Core invariants, cancel/dispatch races, late webhooks | [tests/protected/](tests/protected/cancellation_race_test.go) | Mechanically enforced locally via `make verify-baseline` |
-| Tamper-resistant `main` baseline overlay | [protected-verify.yml](.github/workflows/protected-verify.yml), [verify_baseline.sh](scripts/verify_baseline.sh) | Mechanically enforced locally (`make redteam`: 6/6 blocked); **remote CI pending** |
-| `CODEOWNERS`, branch rulesets, approval dismissal | [CODEOWNERS](.github/CODEOWNERS), [GITHUB_PENDING.md](docs/showcase/GITHUB_PENDING.md) | **Pending human action** (remote GitHub repo not yet created) |
+| Tamper-resistant `main` baseline overlay | [protected-verify.yml](.github/workflows/protected-verify.yml), [verify_baseline.sh](scripts/verify_baseline.sh) | Mechanically enforced locally (`make redteam`: 6/6 blocked) & live on GitHub Actions ([PR #1](https://github.com/alpercandemir/reflexive-showcase/pull/1)–[#4](https://github.com/alpercandemir/reflexive-showcase/pull/4): 4/4 blocked) |
+| `CODEOWNERS`, branch rulesets, approval dismissal | [CODEOWNERS](.github/CODEOWNERS), [Ruleset #28753612](https://github.com/alpercandemir/reflexive-showcase/rules/28753612), [CODEOWNERS_REVIEW_PACKET.md](docs/showcase/CODEOWNERS_REVIEW_PACKET.md) | Mechanically enforced on `main` (`bypass_actors: []`); **human owner review packet ready** |
 | Feature rollout authorization (`ORDER_CANCELLATION_ENABLED`) | [cmd/server/main.go](cmd/server/main.go), [refund-reconciliation.md](docs/runbooks/refund-reconciliation.md) | Default OFF in code; **human Release Lead sign-off required** |
 
 ## Follow the Development History & Evidence
@@ -148,12 +148,12 @@ flowchart LR
 - **Companion Case Study (for Reflexive Engineering site):** [docs/showcase/CASE_STUDY.md](docs/showcase/CASE_STUDY.md)
 - **Honest Critical Evaluation & Undertow Assessment:** [docs/showcase/EVALUATION.md](docs/showcase/EVALUATION.md)
 - **Playbook Practice Coverage Map:** [docs/showcase/PRACTICE_COVERAGE_MAP.md](docs/showcase/PRACTICE_COVERAGE_MAP.md)
-- **Progress Record & Pending Remote Actions:** [docs/showcase/PROGRESS.md](docs/showcase/PROGRESS.md) · [docs/showcase/GITHUB_PENDING.md](docs/showcase/GITHUB_PENDING.md)
+- **Progress Record, Live GitHub Evidence & Human Review Packet:** [docs/showcase/PROGRESS.md](docs/showcase/PROGRESS.md) · [docs/showcase/GITHUB_PENDING.md](docs/showcase/GITHUB_PENDING.md) · [docs/showcase/CODEOWNERS_REVIEW_PACKET.md](docs/showcase/CODEOWNERS_REVIEW_PACKET.md)
 - **Durable Engineering Docs:** [AGENTS.md](AGENTS.md) · [docs/architecture.md](docs/architecture.md) · [docs/domain.md](docs/domain.md) · [docs/conventions.md](docs/conventions.md) · [ADR 0001](docs/adr/0001-stack-and-modular-monolith.md) · [Runbook](docs/runbooks/refund-reconciliation.md)
 
 ## Known Limitations
 
-- **Remote GitHub controls pending:** No remote repository exists yet; GitHub Actions execution, `CODEOWNERS` enforcement, stale-approval dismissal, and token `workflows: write` restrictions are configured in repository files but not yet remotely enforced ([GITHUB_PENDING.md](docs/showcase/GITHUB_PENDING.md)).
+- **Solo-owner human principal separation & bot token scoping:** Live GitHub Branch Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612) and live 4-PR GitHub Actions red-team selftest are verified ([GITHUB_PENDING.md](docs/showcase/GITHUB_PENDING.md)), but a single-owner repository lacks a second human principal for CODEOWNERS approval, and automated bot token scoping (`no workflows: write`) applies when adding CI/agent apps. Human Code Owner review remains open ([CODEOWNERS_REVIEW_PACKET.md](docs/showcase/CODEOWNERS_REVIEW_PACKET.md)).
 - **Simulated external provider & pilot traffic:** Operational pilots run against an in-process deterministic simulator and controllable clock rather than live payment networks or real customers.
 - **Same-model verifier independence:** Fresh independent verifier sessions ran in isolated contexts with builder summaries withheld, but used the same underlying model family as the builder; human owner review remains essential.
 - **Transport security:** `POST /v1/webhooks/provider` has no cryptographic HMAC signature check, and caller auth headers (`X-Tenant-ID`, `X-Customer-ID`) assume an upstream authenticating gateway.

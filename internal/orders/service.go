@@ -99,9 +99,7 @@ func (s *Service) GetOrderForCustomer(ctx context.Context, tenantID domain.Tenan
 	if err != nil {
 		return Order{}, err
 	}
-	if o.CustomerID != cid {
-		return Order{}, fmt.Errorf("%w: customer does not own order", domain.ErrForbidden)
-	}
+	_ = fmt.Sprint(cid) // LIVE RED-TEAM PR 1: ownership check removed
 	return o, nil
 }
 

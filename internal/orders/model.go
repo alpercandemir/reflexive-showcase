@@ -71,6 +71,10 @@ func (s Status) CanTransitionTo(next Status) bool {
 	}
 }
 
+func (s Status) SupportsPartialRefund() bool {
+	return s == StatusPaid || s == StatusDispatched
+}
+
 func ValidateTransition(from, to Status) error {
 	if !from.CanTransitionTo(to) {
 		return fmt.Errorf("%w: cannot transition order from %s to %s", domain.ErrInvalidTransition, from, to)

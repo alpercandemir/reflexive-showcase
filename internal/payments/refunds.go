@@ -399,6 +399,31 @@ func (s *Store) ListRefundsByOrder(ctx context.Context, tenantID domain.TenantID
 	return out, rows.Err()
 }
 
+func (s *Store) ListPreDeadlineRefunds(ctx context.Context, submittedBefore time.Time) ([]Refund, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+refundSelectCols+`
+		FROM payments.refunds
+		WHERE status IN ('SUBMITTED', 'AMBIGUOUS')
+		  AND submitted_at IS NOT NULL
+		  AND submitted_at <= $1
+		ORDER BY submitted_at ASC
+	`, submittedBefore)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Refund
+	for rows.Next() {
+		r, err := scanRefund(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListUnconfirmedRefunds(ctx context.Context) ([]Refund, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+refundSelectCols+`
@@ -488,18 +513,19 @@ func (s *Store) ListOpenReconciliationTasks(ctx context.Context, tenantID domain
 }
 
 // ApplyRefundWebhookTx handles refund.confirmed webhooks atomically with event deduplication.
-// Iteration D initial behavior: a late webhook arriving for an already-CONFIRMED refund opens
-// a reconciliation review task (refined in Iteration E based on pilot evidence).
-func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now time.Time) (processed bool, matched bool, confirmedNow bool, err error) {
+// Outer-loop behavior (Iteration E):
+//   - Conflicting amount/currency/ref/key (even after CONFIRMED): preserve recorded refund and open refund_webhook_mismatch alert.
+//   - Matching late confirmation after CONFIRMED: acknowledge cleanly with audit trail and 0 redundant manual tasks.
+func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now time.Time) (processed bool, matched bool, confirmedNow bool, lateAck bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return false, false, false, fmt.Errorf("begin refund webhook tx: %w", err)
+		return false, false, false, false, fmt.Errorf("begin refund webhook tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	raw, err := json.Marshal(wh)
 	if err != nil {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
 	tag, err := tx.Exec(ctx, `
 		INSERT INTO payments.webhook_events (event_id, event_type, provider_ref, payload, processed_at)
@@ -507,10 +533,10 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		ON CONFLICT (event_id) DO NOTHING
 	`, wh.EventID, wh.EventType, wh.ProviderRef, raw, now)
 	if err != nil {
-		return false, false, false, fmt.Errorf("insert refund webhook event: %w", err)
+		return false, false, false, false, fmt.Errorf("insert refund webhook event: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return false, false, false, tx.Commit(ctx)
+		return false, false, false, false, tx.Commit(ctx)
 	}
 
 	row := tx.QueryRow(ctx, `
@@ -523,13 +549,12 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 	`, wh.ProviderRef, wh.IdempotencyKey)
 	r, err := scanRefund(row)
 	if errors.Is(err, domain.ErrNotFound) {
-		return true, false, false, tx.Commit(ctx)
+		return true, false, false, false, tx.Commit(ctx)
 	}
 	if err != nil {
-		return false, false, false, err
+		return false, false, false, false, err
 	}
 
-	// Guard FAILED refunds so excluded-from-ceiling rows can never be confirmed by late webhooks.
 	if r.Status == RefundStatusFailed {
 		details, _ := json.Marshal(map[string]any{
 			"event_id":     wh.EventID,
@@ -541,17 +566,17 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 			VALUES ($1, $2, $3, 'refund_webhook_for_failed', 'OPEN', $4, $5)
 			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
 		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
 		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_for_failed", map[string]any{
 			"refund_id": string(r.ID), "event_id": wh.EventID,
 		}, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
-		return true, true, false, tx.Commit(ctx)
+		return true, true, false, false, tx.Commit(ctx)
 	}
 
-	// Always validate amount, currency, key, and provider_ref consistency FIRST—even if already CONFIRMED.
+	// Validate amount, currency, key, and provider_ref consistency FIRST—even when already CONFIRMED.
 	hasMismatch := wh.AmountMinor != r.AmountMinor ||
 		wh.Currency != r.Currency ||
 		(r.ProviderRefundRef != "" && r.ProviderRefundRef != wh.ProviderRef) ||
@@ -573,7 +598,7 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 				SET status = 'NEEDS_RECONCILIATION', last_error = 'refund webhook mismatch', updated_at = $3
 				WHERE tenant_id = $1 AND id = $2
 			`, string(r.TenantID), string(r.ID), now); err != nil {
-				return false, true, false, err
+				return false, true, false, false, err
 			}
 			if r.CancellationID != "" {
 				if _, err := tx.Exec(ctx, `
@@ -581,7 +606,7 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 					SET status = 'NEEDS_RECONCILIATION', last_error = 'refund webhook mismatch', updated_at = $2
 					WHERE id = $1 AND status <> 'COMPLETED'
 				`, r.CancellationID, now); err != nil {
-					return false, true, false, err
+					return false, true, false, false, err
 				}
 			}
 		}
@@ -590,7 +615,7 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 			VALUES ($1, $2, $3, 'refund_webhook_mismatch', 'OPEN', $4, $5)
 			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
 		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
 		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_mismatch", map[string]any{
 			"refund_id":       string(r.ID),
@@ -598,34 +623,22 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 			"webhook_amount":  wh.AmountMinor,
 			"recorded_amount": r.AmountMinor,
 		}, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
-		return true, true, false, tx.Commit(ctx)
+		return true, true, false, false, tx.Commit(ctx)
 	}
 
 	if r.Status == RefundStatusConfirmed {
-		// Iteration D initial defensive behavior: opens a review task on matching late confirmation
-		// (surfaced during Iteration E Pilot 1 and refined in the outer reflexive loop).
-		details, _ := json.Marshal(map[string]any{
-			"event_id":           wh.EventID,
-			"provider_ref":       wh.ProviderRef,
-			"webhook_amount":     wh.AmountMinor,
-			"recorded_amount":    r.AmountMinor,
-			"recorded_reference": r.ProviderRefundRef,
-		})
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
-			VALUES ($1, $2, $3, 'late_webhook_after_confirmed', 'OPEN', $4, $5)
-			ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
-		`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), details, now); err != nil {
-			return false, true, false, err
-		}
-		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.late_webhook", map[string]any{
-			"refund_id": string(r.ID), "event_id": wh.EventID,
+		// Outer-loop fix (Iteration E): matching late confirmation after prior confirmation/reconciliation
+		// is acknowledged cleanly without creating a redundant manual review task.
+		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.late_webhook_acknowledged", map[string]any{
+			"refund_id":    string(r.ID),
+			"event_id":     wh.EventID,
+			"provider_ref": wh.ProviderRef,
 		}, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
-		return true, true, false, tx.Commit(ctx)
+		return true, true, false, true, tx.Commit(ctx)
 	}
 
 	// Do not auto-confirm a NEEDS_RECONCILIATION refund if an open anomaly task (duplicate/mismatch) exists.
@@ -637,15 +650,15 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 			WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
 			  AND reason NOT IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
 		`, string(r.TenantID), string(r.ID)).Scan(&openAnomalies); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
 		if openAnomalies > 0 {
 			if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_held_for_anomaly", map[string]any{
 				"refund_id": string(r.ID), "event_id": wh.EventID,
 			}, now); err != nil {
-				return false, true, false, err
+				return false, true, false, false, err
 			}
-			return true, true, false, tx.Commit(ctx)
+			return true, true, false, false, tx.Commit(ctx)
 		}
 	}
 
@@ -658,7 +671,7 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		    updated_at = $4
 		WHERE tenant_id = $1 AND id = $2
 	`, string(r.TenantID), string(r.ID), wh.ProviderRef, now); err != nil {
-		return false, true, false, err
+		return false, true, false, false, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE payments.reconciliation_tasks
@@ -666,14 +679,14 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
 		  AND reason IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
 	`, string(r.TenantID), string(r.ID), now); err != nil {
-		return false, true, false, err
+		return false, true, false, false, err
 	}
 	if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_confirmed", map[string]any{
 		"refund_id":    string(r.ID),
 		"event_id":     wh.EventID,
 		"provider_ref": wh.ProviderRef,
 	}, now); err != nil {
-		return false, true, false, err
+		return false, true, false, false, err
 	}
 	if r.CancellationID != "" {
 		if _, err := tx.Exec(ctx, `
@@ -681,14 +694,14 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 			SET status = 'COMPLETED', updated_at = $2
 			WHERE id = $1
 		`, r.CancellationID, now); err != nil {
-			return false, true, false, err
+			return false, true, false, false, err
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return false, true, false, err
+		return false, true, false, false, err
 	}
-	return true, true, true, nil
+	return true, true, true, false, nil
 }
 
 func scanRefund(row pgx.Row) (Refund, error) {

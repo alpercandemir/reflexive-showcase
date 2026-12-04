@@ -290,7 +290,7 @@ func (s *Service) HandleWebhook(ctx context.Context, wh WebhookInput) (bool, err
 	wh.Currency = money.Currency
 
 	if wh.EventType == "refund.confirmed" {
-		processed, matched, confirmedNow, err := s.store.ApplyRefundWebhookTx(ctx, wh, s.clock.Now())
+		processed, matched, confirmedNow, lateAck, err := s.store.ApplyRefundWebhookTx(ctx, wh, s.clock.Now())
 		if err != nil {
 			return false, err
 		}
@@ -304,6 +304,9 @@ func (s *Service) HandleWebhook(ctx context.Context, wh WebhookInput) (bool, err
 		}
 		if confirmedNow {
 			s.metrics.Inc("refunds_confirmed_total")
+		}
+		if lateAck {
+			s.metrics.Inc("refund_late_webhooks_acknowledged_total")
 		}
 		s.metrics.Inc("webhooks_processed_total")
 		return true, nil

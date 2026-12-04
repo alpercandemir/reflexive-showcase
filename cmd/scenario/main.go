@@ -212,7 +212,7 @@ func runPilot(ctx context.Context, pools *platform.DBPools, enablePreDeadlineLoo
 	// At T+8m: Pilot 2 runs proactive pre-deadline lookup before the 10m customer SLA!
 	clk.Advance(3 * time.Minute) // T+8m
 	if enablePreDeadlineLookup {
-		if _, err := paymentSvc.ReconcileUnconfirmedRefunds(ctx); err != nil {
+		if _, err := paymentSvc.SweepPreDeadlineRefunds(ctx, 7*time.Minute); err != nil {
 			return rep, err
 		}
 	}

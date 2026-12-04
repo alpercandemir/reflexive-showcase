@@ -373,6 +373,18 @@ type RefundReconcileResult struct {
 	Escalated int `json:"escalated"`
 }
 
+// SweepPreDeadlineRefunds proactively checks SUBMITTED/AMBIGUOUS refunds older than minAge
+// (e.g., T+8m ahead of the 10-minute confirmation SLA) via read-only provider lookup so delayed
+// webhooks do not breach customer SLAs and never trigger duplicate provider transfers.
+func (s *Service) SweepPreDeadlineRefunds(ctx context.Context, minAge time.Duration) (RefundReconcileResult, error) {
+	cutoff := s.clock.Now().Add(-minAge)
+	list, err := s.store.ListPreDeadlineRefunds(ctx, cutoff)
+	if err != nil {
+		return RefundReconcileResult{}, err
+	}
+	return s.reconcileRefundList(ctx, list)
+}
+
 // ReconcileUnconfirmedRefunds queries the provider ledger for unconfirmed refunds and confirms
 // matched transfers or atomically escalates anomalies without resubmitting external money transfers.
 func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconcileResult, error) {
@@ -380,6 +392,10 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 	if err != nil {
 		return RefundReconcileResult{}, err
 	}
+	return s.reconcileRefundList(ctx, list)
+}
+
+func (s *Service) reconcileRefundList(ctx context.Context, list []Refund) (RefundReconcileResult, error) {
 	var res RefundReconcileResult
 	now := s.clock.Now()
 	reconcilable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous, RefundStatusNeedsReconciliation}

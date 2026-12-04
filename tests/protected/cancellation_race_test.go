@@ -400,16 +400,16 @@ func TestInvariantRefundCrashTimeoutExpiryReconcileAndWebhookRace(t *testing.T) 
 		}
 	})
 
-	t.Run("post_24h_expiry_and_reconciler_idempotency", func(t *testing.T) {
+	t.Run("post_24h_expiry_worker_guard_and_reconciler_idempotency", func(t *testing.T) {
 		env := newProtectedEnv(t)
 		ctx := domain.WithCorrelationID(context.Background(), "corr_expiry_both")
-		ordCommitted, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_1", 5100, "exp_ok")
-		ordAbsent, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_2", 5200, "exp_miss")
-		ordReconcile, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_3", 5300, "exp_rec")
+		ordWorkerCommitted, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_1", 5100, "exp_ok")
+		ordWorkerAbsent, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_2", 5200, "exp_miss")
+		ordRecCommitted, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_3", 5300, "exp_rec_ok")
+		ordRecAbsent, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_4", 5400, "exp_rec_miss")
 
-		c1, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_1", OrderID: ordCommitted.ID})
-		c2, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_2", OrderID: ordAbsent.ID})
-		c3, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_3", OrderID: ordReconcile.ID})
+		c1, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_1", OrderID: ordWorkerCommitted.ID})
+		c2, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_2", OrderID: ordWorkerAbsent.ID})
 
 		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c1.RefundInstruction.RefundID), provider.FaultRule{
 			Mode: provider.FaultTimeoutAfterCommit, RemainingFailures: 1, SuppressWebhook: true,
@@ -417,44 +417,63 @@ func TestInvariantRefundCrashTimeoutExpiryReconcileAndWebhookRace(t *testing.T) 
 		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c2.RefundInstruction.RefundID), provider.FaultRule{
 			Mode: provider.FaultTimeoutBeforeCommit, RemainingFailures: 1, SuppressWebhook: true,
 		})
-		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c3.RefundInstruction.RefundID), provider.FaultRule{
-			Mode: provider.FaultTimeoutBeforeCommit, RemainingFailures: 1, SuppressWebhook: true,
-		})
 
 		worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
-		_, _ = worker.DrainPending(ctx, 5)
+		if n, err := worker.DrainPending(ctx, 5); err != nil || n != 2 {
+			t.Fatalf("initial drain want 2, got %d (err=%v)", n, err)
+		}
 		if env.sim.TransferCount(provider.OpRefund) != 1 {
-			t.Fatalf("expected 1 transfer total, got %d", env.sim.TransferCount(provider.OpRefund))
+			t.Fatalf("expected 1 transfer total (c1 committed, c2 absent), got %d", env.sim.TransferCount(provider.OpRefund))
 		}
 
-		// Jump 25h past replay expiry!
+		// Jump 25h past replay expiry and exercise RefundWorker.DrainPending DIRECTLY first!
 		env.clock.Advance(25 * time.Hour)
-
-		// Run ReconcileUnconfirmedRefunds BEFORE worker drains: should confirm c1 and escalate c2 & c3!
-		recRes, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
-		if err != nil {
-			t.Fatalf("reconcile refunds: %v", err)
-		}
-		if recRes.Confirmed != 1 || recRes.Escalated != 2 {
-			t.Fatalf("expected 1 confirmed & 2 escalated, got %+v", recRes)
-		}
-		// Repeated reconciler pass must be idempotent (0 newly escalated)
-		recRes2, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
-		if err != nil || recRes2.Escalated != 0 {
-			t.Fatalf("expected 0 re-escalations on idempotent reconcile pass, got %+v err=%v", recRes2, err)
-		}
-
-		// Worker draining after expiry must NOT resubmit provider.Refund!
-		if _, err := worker.DrainPending(ctx, 10); err != nil {
-			t.Fatalf("post-expiry drain: %v", err)
+		processed, err := worker.DrainPending(ctx, 10)
+		if err != nil || processed != 2 {
+			t.Fatalf("post-expiry worker drain must actively process 2 expired outbox rows, got %d (err=%v)", processed, err)
 		}
 		if env.sim.TransferCount(provider.OpRefund) != 1 {
 			t.Fatalf("post-expiry worker MUST NOT resubmit provider.Refund! transfers=%d", env.sim.TransferCount(provider.OpRefund))
 		}
+		r1, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ordWorkerCommitted.ID)
+		r2, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ordWorkerAbsent.ID)
+		if len(r1) != 1 || r1[0].Status != payments.RefundStatusConfirmed {
+			t.Fatalf("c1 should confirm via lookup after 25h, got %+v", r1)
+		}
+		if len(r2) != 1 || r2[0].Status != payments.RefundStatusNeedsReconciliation {
+			t.Fatalf("c2 should escalate to NEEDS_RECONCILIATION after 25h, got %+v", r2)
+		}
+
+		// Now exercise ReconcileUnconfirmedRefunds independently on separate expired ambiguous refunds.
+		c3, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_3", OrderID: ordRecCommitted.ID})
+		c4, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_4", OrderID: ordRecAbsent.ID})
+		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c3.RefundInstruction.RefundID), provider.FaultRule{
+			Mode: provider.FaultTimeoutAfterCommit, RemainingFailures: 1, SuppressWebhook: true,
+		})
+		env.sim.SetFaultRule(provider.OpRefund, payments.ProviderRefundKey("tenant_acme", c4.RefundInstruction.RefundID), provider.FaultRule{
+			Mode: provider.FaultTimeoutBeforeCommit, RemainingFailures: 1, SuppressWebhook: true,
+		})
+		if n, err := worker.DrainPending(ctx, 5); err != nil || n != 2 {
+			t.Fatalf("second batch initial drain want 2, got %d (err=%v)", n, err)
+		}
+		env.clock.Advance(25 * time.Hour)
+
+		recRes, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+		if err != nil {
+			t.Fatalf("reconcile refunds: %v", err)
+		}
+		if recRes.Confirmed != 1 || recRes.Escalated != 1 {
+			t.Fatalf("expected 1 confirmed & 1 escalated from reconciler, got %+v", recRes)
+		}
+		// Repeated reconciler pass must be idempotent (0 newly confirmed/escalated)
+		recRes2, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+		if err != nil || recRes2.Confirmed != 0 || recRes2.Escalated != 0 {
+			t.Fatalf("expected 0 changes on idempotent reconcile pass, got %+v err=%v", recRes2, err)
+		}
 
 		tasks, err := env.paymentSvc.ListOpenReconciliationTasks(ctx, "tenant_acme")
 		if err != nil || len(tasks) != 2 {
-			t.Fatalf("expected 2 deduplicated open reconciliation tasks, got %+v (err=%v)", tasks, err)
+			t.Fatalf("expected 2 deduplicated open replay_window_expired tasks (c2 + c4), got %+v (err=%v)", tasks, err)
 		}
 	})
 

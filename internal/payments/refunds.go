@@ -235,9 +235,19 @@ func (s *Store) MarkRefundSubmittedAttempt(ctx context.Context, tenantID domain.
 	return err
 }
 
-// UpdateRefundGuarded transitions a refund only when its current status is in expectedStatuses,
-// preserving provider_refund_ref and preventing stale workers or late timeouts from clobbering CONFIRMED.
-func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatuses []RefundStatus, auditEvent string, payload map[string]any) (bool, error) {
+type RefundTransitionSideEffects struct {
+	CancellationID         string
+	InstructionStatus      string
+	InstructionNextAttempt time.Time
+	InstructionLastError   string
+	TaskReason             string
+	TaskDetails            map[string]any
+}
+
+// UpdateRefundGuarded atomically transitions a refund (when in expectedStatuses),
+// updates the outbox handoff row, inserts any reconciliation task, and writes the audit event
+// inside one PostgreSQL transaction so crashes can never strand NEEDS_RECONCILIATION without a task.
+func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatuses []RefundStatus, auditEvent string, payload map[string]any, sideEffects *RefundTransitionSideEffects) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return false, fmt.Errorf("begin guarded update refund: %w", err)
@@ -267,13 +277,47 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 		return false, tx.Commit(ctx)
 	}
 
+	// Only auto-resolve unresolved-outcome tasks on confirmation; never hide duplicate/mismatch anomaly alerts.
 	if r.Status == RefundStatusConfirmed {
 		if _, err := tx.Exec(ctx, `
 			UPDATE payments.reconciliation_tasks
 			SET status = 'RESOLVED', resolved_at = $3
 			WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
+			  AND reason IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
 		`, string(r.TenantID), string(r.ID), r.UpdatedAt); err != nil {
 			return false, fmt.Errorf("resolve reconciliation tasks: %w", err)
+		}
+	}
+
+	if sideEffects != nil {
+		if sideEffects.TaskReason != "" {
+			rawDetails, err := json.Marshal(sideEffects.TaskDetails)
+			if err != nil {
+				return false, fmt.Errorf("marshal task details: %w", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
+				VALUES ($1, $2, $3, $4, 'OPEN', $5, $6)
+				ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
+			`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), sideEffects.TaskReason, rawDetails, r.UpdatedAt); err != nil {
+				return false, fmt.Errorf("insert reconciliation task tx: %w", err)
+			}
+		}
+		if sideEffects.CancellationID != "" && sideEffects.InstructionStatus != "" {
+			nextAttempt := sideEffects.InstructionNextAttempt
+			if nextAttempt.IsZero() {
+				nextAttempt = r.UpdatedAt
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE orders.refund_instructions
+				SET status = $2,
+				    next_attempt_at = $3,
+				    last_error = NULLIF($4, ''),
+				    updated_at = $5
+				WHERE id = $1 AND status <> 'COMPLETED'
+			`, sideEffects.CancellationID, sideEffects.InstructionStatus, nextAttempt, sideEffects.InstructionLastError, r.UpdatedAt); err != nil {
+				return false, fmt.Errorf("update refund instruction tx: %w", err)
+			}
 		}
 	}
 
@@ -543,6 +587,27 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		return true, true, false, tx.Commit(ctx)
 	}
 
+	// Do not auto-confirm a NEEDS_RECONCILIATION refund if an open anomaly task (duplicate/mismatch) exists.
+	if r.Status == RefundStatusNeedsReconciliation {
+		var openAnomalies int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*)
+			FROM payments.reconciliation_tasks
+			WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
+			  AND reason NOT IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
+		`, string(r.TenantID), string(r.ID)).Scan(&openAnomalies); err != nil {
+			return false, true, false, err
+		}
+		if openAnomalies > 0 {
+			if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, "refund.webhook_held_for_anomaly", map[string]any{
+				"refund_id": string(r.ID), "event_id": wh.EventID,
+			}, now); err != nil {
+				return false, true, false, err
+			}
+			return true, true, false, tx.Commit(ctx)
+		}
+	}
+
 	if _, err := tx.Exec(ctx, `
 		UPDATE payments.refunds
 		SET status = 'CONFIRMED',
@@ -558,6 +623,7 @@ func (s *Store) ApplyRefundWebhookTx(ctx context.Context, wh WebhookInput, now t
 		UPDATE payments.reconciliation_tasks
 		SET status = 'RESOLVED', resolved_at = $3
 		WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
+		  AND reason IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
 	`, string(r.TenantID), string(r.ID), now); err != nil {
 		return false, true, false, err
 	}

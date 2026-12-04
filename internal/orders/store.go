@@ -157,6 +157,9 @@ func (s *Store) TransitionStatus(ctx context.Context, tenantID domain.TenantID, 
 	if tenantID == "" {
 		return Order{}, false, fmt.Errorf("%w: tenant_id required", domain.ErrValidation)
 	}
+	if target == StatusCancelled {
+		return Order{}, false, fmt.Errorf("%w: use CancelOrder to transition order to CANCELLED", domain.ErrValidation)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Order{}, false, fmt.Errorf("begin transition order: %w", err)
@@ -324,30 +327,6 @@ func (s *Store) CancelOrder(ctx context.Context, tenantID domain.TenantID, custo
 
 func getRefundInstructionTx(ctx context.Context, tx pgx.Tx, tenantID domain.TenantID, orderID domain.OrderID) (RefundInstruction, error) {
 	row := tx.QueryRow(ctx, `
-		SELECT id, refund_id, tenant_id, order_id, customer_id, amount_minor, currency, reason, status, created_at
-		FROM orders.refund_instructions
-		WHERE tenant_id = $1 AND order_id = $2
-	`, string(tenantID), string(orderID))
-	var inst RefundInstruction
-	var refID, tid, oid, cid string
-	if err := row.Scan(&inst.CancellationID, &refID, &tid, &oid, &cid, &inst.AmountMinor, &inst.Currency, &inst.Reason, &inst.Status, &inst.CreatedAt); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return RefundInstruction{}, domain.ErrNotFound
-		}
-		return RefundInstruction{}, err
-	}
-	inst.RefundID = domain.RefundID(refID)
-	inst.TenantID = domain.TenantID(tid)
-	inst.OrderID = domain.OrderID(oid)
-	inst.CustomerID = domain.CustomerID(cid)
-	return inst, nil
-}
-
-func (s *Store) GetRefundInstructionByOrder(ctx context.Context, tenantID domain.TenantID, orderID domain.OrderID) (RefundInstruction, error) {
-	if tenantID == "" {
-		return RefundInstruction{}, fmt.Errorf("%w: tenant_id required", domain.ErrValidation)
-	}
-	row := s.pool.QueryRow(ctx, `
 		SELECT id, refund_id, tenant_id, order_id, customer_id, amount_minor, currency, reason, status, created_at
 		FROM orders.refund_instructions
 		WHERE tenant_id = $1 AND order_id = $2

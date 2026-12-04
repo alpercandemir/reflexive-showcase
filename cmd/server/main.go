@@ -106,7 +106,9 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -116,6 +118,9 @@ func main() {
 	logger.Info("starting order-payment service", "addr", srv.Addr, "provider_state_file", statePath)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		logger.Error("server exited", "error", err)
+		stop()
+		<-shutdownDone
 		os.Exit(1)
 	}
+	<-shutdownDone
 }

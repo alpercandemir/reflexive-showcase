@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS payments.refunds (
 
 CREATE INDEX IF NOT EXISTS idx_payments_refunds_order ON payments.refunds (tenant_id, order_id);
 CREATE INDEX IF NOT EXISTS idx_payments_refunds_status ON payments.refunds (status, submitted_at);
+CREATE INDEX IF NOT EXISTS idx_payments_refunds_provider_ref ON payments.refunds (provider_refund_ref) WHERE provider_refund_ref IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS payments.reconciliation_tasks (
     id TEXT PRIMARY KEY,

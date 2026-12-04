@@ -225,14 +225,17 @@ func (s *Store) EnsureRefundRecord(ctx context.Context, r Refund) (Refund, bool,
 	return r, true, nil
 }
 
-func (s *Store) MarkRefundSubmittedAttempt(ctx context.Context, tenantID domain.TenantID, refundID domain.RefundID, now time.Time) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) MarkRefundSubmittedAttempt(ctx context.Context, tenantID domain.TenantID, refundID domain.RefundID, now time.Time) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE payments.refunds
 		SET submitted_at = COALESCE(submitted_at, $3),
 		    updated_at = $3
-		WHERE tenant_id = $1 AND id = $2
+		WHERE tenant_id = $1 AND id = $2 AND status IN ('PENDING', 'AMBIGUOUS')
 	`, string(tenantID), string(refundID), now)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 type RefundTransitionSideEffects struct {
@@ -245,8 +248,8 @@ type RefundTransitionSideEffects struct {
 }
 
 // UpdateRefundGuarded atomically transitions a refund (when in expectedStatuses),
-// updates the outbox handoff row, inserts any reconciliation task, and writes the audit event
-// inside one PostgreSQL transaction so crashes can never strand NEEDS_RECONCILIATION without a task.
+// enforces the open-anomaly hold before confirming, preserves existing provider_refund_ref,
+// updates the outbox handoff row, inserts any reconciliation task, and writes the audit event.
 func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatuses []RefundStatus, auditEvent string, payload map[string]any, sideEffects *RefundTransitionSideEffects) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -254,27 +257,60 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	expected := make([]string, len(expectedStatuses))
-	for i, st := range expectedStatuses {
-		expected[i] = string(st)
+	// Lock the refund row first so anomaly checks and status transition serialize cleanly.
+	var currentStatus string
+	if err := tx.QueryRow(ctx, `
+		SELECT status
+		FROM payments.refunds
+		WHERE tenant_id = $1 AND id = $2
+		FOR UPDATE
+	`, string(r.TenantID), string(r.ID)).Scan(&currentStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, tx.Commit(ctx)
+		}
+		return false, fmt.Errorf("lock refund for guarded update: %w", err)
 	}
 
-	tag, err := tx.Exec(ctx, `
+	statusAllowed := false
+	for _, st := range expectedStatuses {
+		if string(st) == currentStatus {
+			statusAllowed = true
+			break
+		}
+	}
+	if !statusAllowed {
+		return false, tx.Commit(ctx)
+	}
+
+	// Refuse auto-confirmation while any open non-timeout anomaly task exists.
+	if r.Status == RefundStatusConfirmed {
+		var openAnomalies int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*)
+			FROM payments.reconciliation_tasks
+			WHERE tenant_id = $1 AND refund_id = $2 AND status = 'OPEN'
+			  AND reason NOT IN ('replay_window_expired', 'submitted_refund_missing_at_provider')
+		`, string(r.TenantID), string(r.ID)).Scan(&openAnomalies); err != nil {
+			return false, fmt.Errorf("check open anomaly tasks: %w", err)
+		}
+		if openAnomalies > 0 {
+			return false, tx.Commit(ctx)
+		}
+	}
+
+	_, err = tx.Exec(ctx, `
 		UPDATE payments.refunds
 		SET status = $3,
-		    provider_refund_ref = COALESCE(NULLIF($4, ''), provider_refund_ref),
+		    provider_refund_ref = COALESCE(NULLIF(provider_refund_ref, ''), NULLIF($4, '')),
 		    submitted_at = COALESCE(submitted_at, $5),
 		    confirmed_at = COALESCE(confirmed_at, $6),
 		    last_error = NULLIF($7, ''),
 		    updated_at = $8
-		WHERE tenant_id = $1 AND id = $2 AND status = ANY($9)
+		WHERE tenant_id = $1 AND id = $2
 	`, string(r.TenantID), string(r.ID), string(r.Status), r.ProviderRefundRef,
-		r.SubmittedAt, r.ConfirmedAt, r.LastError, r.UpdatedAt, expected)
+		r.SubmittedAt, r.ConfirmedAt, r.LastError, r.UpdatedAt)
 	if err != nil {
 		return false, fmt.Errorf("guarded update refund: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return false, tx.Commit(ctx)
 	}
 
 	// Only auto-resolve unresolved-outcome tasks on confirmation; never hide duplicate/mismatch anomaly alerts.
@@ -289,19 +325,22 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 		}
 	}
 
+	taskInserted := false
 	if sideEffects != nil {
 		if sideEffects.TaskReason != "" {
 			rawDetails, err := json.Marshal(sideEffects.TaskDetails)
 			if err != nil {
 				return false, fmt.Errorf("marshal task details: %w", err)
 			}
-			if _, err := tx.Exec(ctx, `
+			ttag, err := tx.Exec(ctx, `
 				INSERT INTO payments.reconciliation_tasks (id, tenant_id, refund_id, reason, status, details, created_at)
 				VALUES ($1, $2, $3, $4, 'OPEN', $5, $6)
 				ON CONFLICT (tenant_id, refund_id, reason) WHERE status = 'OPEN' DO NOTHING
-			`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), sideEffects.TaskReason, rawDetails, r.UpdatedAt); err != nil {
+			`, domain.GenerateID("rectask"), string(r.TenantID), string(r.ID), sideEffects.TaskReason, rawDetails, r.UpdatedAt)
+			if err != nil {
 				return false, fmt.Errorf("insert reconciliation task tx: %w", err)
 			}
+			taskInserted = ttag.RowsAffected() > 0
 		}
 		if sideEffects.CancellationID != "" && sideEffects.InstructionStatus != "" {
 			nextAttempt := sideEffects.InstructionNextAttempt
@@ -321,7 +360,9 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 		}
 	}
 
-	if auditEvent != "" {
+	// If refund stayed in NEEDS_RECONCILIATION and the same open task already existed, skip duplicate audit & report changed=false.
+	changed := currentStatus != string(r.Status) || taskInserted
+	if auditEvent != "" && changed {
 		if err := appendPaymentAuditTx(ctx, tx, r.TenantID, r.PaymentID, auditEvent, payload, r.UpdatedAt); err != nil {
 			return false, err
 		}
@@ -329,7 +370,7 @@ func (s *Store) UpdateRefundGuarded(ctx context.Context, r Refund, expectedStatu
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
-	return true, nil
+	return changed, nil
 }
 
 func (s *Store) ListRefundsByOrder(ctx context.Context, tenantID domain.TenantID, orderID domain.OrderID) ([]Refund, error) {

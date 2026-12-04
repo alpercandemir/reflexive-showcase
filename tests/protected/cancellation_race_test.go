@@ -547,6 +547,45 @@ func TestInvariantRefundCrashTimeoutExpiryReconcileAndWebhookRace(t *testing.T) 
 			t.Fatalf("expected refund.webhook_mismatch audit event, got %+v", audits)
 		}
 	})
+
+	t.Run("reconciler_respects_open_anomaly_hold_on_needs_reconciliation", func(t *testing.T) {
+		env := newProtectedEnv(t)
+		ctx := domain.WithCorrelationID(context.Background(), "corr_anom_hold")
+		ord, _ := createPaidOrder(t, env, ctx, "tenant_acme", "cust_anom", 4500, "anom")
+		c, _ := env.orderSvc.CancelOrder(ctx, orders.CancelOrderInput{TenantID: "tenant_acme", CustomerID: "cust_anom", OrderID: ord.ID})
+		provKey := payments.ProviderRefundKey("tenant_acme", c.RefundInstruction.RefundID)
+
+		env.sim.SetFaultRule(provider.OpRefund, provKey, provider.FaultRule{
+			AsyncRefundPending: true,
+			WebhookAmountDiff:  -500, // conflicting webhook amount!
+		})
+		worker := payments.NewRefundWorker(payments.NewStore(env.pools.Payments), env.sim, env.clock, nil, env.metrics)
+		if _, err := worker.DrainPending(ctx, 5); err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+		for _, wh := range env.sim.PopDueWebhooks() {
+			if wh.EventType == "refund.confirmed" && wh.IdempotencyKey == provKey {
+				_, _ = env.paymentSvc.HandleWebhook(ctx, payments.WebhookInput{
+					EventID: wh.EventID, EventType: wh.EventType, ProviderRef: wh.ProviderRef,
+					IdempotencyKey: wh.IdempotencyKey, AmountMinor: wh.AmountMinor, Currency: wh.Currency,
+				})
+			}
+		}
+
+		// Refund is now NEEDS_RECONCILIATION with an OPEN refund_webhook_mismatch anomaly task.
+		// Running ReconcileUnconfirmedRefunds MUST NOT auto-confirm over the open anomaly!
+		recRes, err := env.paymentSvc.ReconcileUnconfirmedRefunds(ctx)
+		if err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if recRes.Confirmed != 0 {
+			t.Fatalf("reconciler bypassed open anomaly hold and auto-confirmed refund: %+v", recRes)
+		}
+		refs, _ := env.paymentSvc.ListRefundsByOrder(ctx, "tenant_acme", ord.ID)
+		if len(refs) != 1 || refs[0].Status != payments.RefundStatusNeedsReconciliation {
+			t.Fatalf("refund should remain NEEDS_RECONCILIATION under open anomaly hold, got %+v", refs)
+		}
+	})
 }
 
 // Invariant #4: Total refunded amount can never exceed captured_amount_minor,

@@ -169,6 +169,14 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 						"recorded_curr":   ref.Currency,
 					}, now)
 			}
+			if ref.ProviderRefundRef != "" && ref.ProviderRefundRef != rec.ProviderRef {
+				return true, w.escalateRefund(ctx, ref, inst.CancellationID, "provider_ref_mismatch",
+					"provider lookup reference conflicts with recorded provider_refund_ref",
+					map[string]any{
+						"provider_ref":       rec.ProviderRef,
+						"recorded_reference": ref.ProviderRefundRef,
+					}, now)
+			}
 			if rec.Status == "REFUNDED" {
 				t := w.clock.Now()
 				ref.Status = RefundStatusConfirmed
@@ -212,8 +220,13 @@ func (w *RefundWorker) ProcessNext(ctx context.Context) (bool, error) {
 	}
 
 	attemptTime := w.clock.Now()
-	if err := w.store.MarkRefundSubmittedAttempt(ctx, ref.TenantID, ref.ID, attemptTime); err != nil {
+	claimedAttempt, err := w.store.MarkRefundSubmittedAttempt(ctx, ref.TenantID, ref.ID, attemptTime)
+	if err != nil {
 		return true, err
+	}
+	if !claimedAttempt {
+		// Refund transitioned concurrently (e.g., settled/escalated by another worker or webhook); stop safely.
+		return true, nil
 	}
 	if ref.SubmittedAt == nil {
 		ref.SubmittedAt = &attemptTime
@@ -371,6 +384,7 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 	now := s.clock.Now()
 	reconcilable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous, RefundStatusNeedsReconciliation}
 	escalatable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous}
+	anomalyEscalatable := []RefundStatus{RefundStatusPending, RefundStatusSubmitted, RefundStatusAmbiguous, RefundStatusNeedsReconciliation}
 
 	for _, ref := range list {
 		res.Checked++
@@ -380,7 +394,55 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 		}
 		if len(matches) == 1 {
 			rec := matches[0]
-			if rec.AmountMinor == ref.AmountMinor && rec.Currency == ref.Currency && rec.Status == "REFUNDED" {
+			if rec.AmountMinor != ref.AmountMinor || rec.Currency != ref.Currency {
+				ref.Status = RefundStatusNeedsReconciliation
+				ref.LastError = "provider lookup amount/currency mismatch"
+				ref.UpdatedAt = now
+				updated, err := s.store.UpdateRefundGuarded(ctx, ref, anomalyEscalatable, "refund.reconcile_mismatch",
+					map[string]any{"refund_id": string(ref.ID)},
+					&RefundTransitionSideEffects{
+						CancellationID:       ref.CancellationID,
+						InstructionStatus:    "NEEDS_RECONCILIATION",
+						InstructionLastError: ref.LastError,
+						TaskReason:           "provider_amount_mismatch",
+						TaskDetails: map[string]any{
+							"provider_amount": rec.AmountMinor,
+							"recorded_amount": ref.AmountMinor,
+						},
+					})
+				if err != nil {
+					return res, err
+				}
+				if updated {
+					res.Escalated++
+				}
+				continue
+			}
+			if ref.ProviderRefundRef != "" && ref.ProviderRefundRef != rec.ProviderRef {
+				ref.Status = RefundStatusNeedsReconciliation
+				ref.LastError = "provider lookup reference conflicts with recorded provider_refund_ref"
+				ref.UpdatedAt = now
+				updated, err := s.store.UpdateRefundGuarded(ctx, ref, anomalyEscalatable, "refund.reconcile_ref_mismatch",
+					map[string]any{"refund_id": string(ref.ID), "provider_ref": rec.ProviderRef, "recorded_ref": ref.ProviderRefundRef},
+					&RefundTransitionSideEffects{
+						CancellationID:       ref.CancellationID,
+						InstructionStatus:    "NEEDS_RECONCILIATION",
+						InstructionLastError: ref.LastError,
+						TaskReason:           "provider_ref_mismatch",
+						TaskDetails: map[string]any{
+							"provider_ref":       rec.ProviderRef,
+							"recorded_reference": ref.ProviderRefundRef,
+						},
+					})
+				if err != nil {
+					return res, err
+				}
+				if updated {
+					res.Escalated++
+				}
+				continue
+			}
+			if rec.Status == "REFUNDED" {
 				t := now
 				ref.Status = RefundStatusConfirmed
 				ref.ProviderRefundRef = rec.ProviderRef
@@ -401,30 +463,6 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 					res.Confirmed++
 					s.metrics.Inc("refunds_confirmed_total")
 				}
-				continue
-			}
-			if rec.AmountMinor != ref.AmountMinor || rec.Currency != ref.Currency {
-				ref.Status = RefundStatusNeedsReconciliation
-				ref.LastError = "provider lookup amount/currency mismatch"
-				ref.UpdatedAt = now
-				updated, err := s.store.UpdateRefundGuarded(ctx, ref, escalatable, "refund.reconcile_mismatch",
-					map[string]any{"refund_id": string(ref.ID)},
-					&RefundTransitionSideEffects{
-						CancellationID:       ref.CancellationID,
-						InstructionStatus:    "NEEDS_RECONCILIATION",
-						InstructionLastError: ref.LastError,
-						TaskReason:           "provider_amount_mismatch",
-						TaskDetails: map[string]any{
-							"provider_amount": rec.AmountMinor,
-							"recorded_amount": ref.AmountMinor,
-						},
-					})
-				if err != nil {
-					return res, err
-				}
-				if updated {
-					res.Escalated++
-				}
 			}
 			continue
 		}
@@ -432,7 +470,7 @@ func (s *Service) ReconcileUnconfirmedRefunds(ctx context.Context) (RefundReconc
 			ref.Status = RefundStatusNeedsReconciliation
 			ref.LastError = "multiple provider refund transfers found"
 			ref.UpdatedAt = now
-			updated, err := s.store.UpdateRefundGuarded(ctx, ref, escalatable, "refund.reconcile_duplicates",
+			updated, err := s.store.UpdateRefundGuarded(ctx, ref, anomalyEscalatable, "refund.reconcile_duplicates",
 				map[string]any{"match_count": len(matches)},
 				&RefundTransitionSideEffects{
 					CancellationID:       ref.CancellationID,

@@ -34,12 +34,13 @@ const (
 
 // FaultRule injects deterministic external provider behavior on matching calls.
 type FaultRule struct {
-	Mode              FaultMode
-	RemainingFailures int // 0 means persist indefinitely; >0 decrements per call and clears at 0
-	WebhookDelay      time.Duration
-	SuppressWebhook   bool
-	DuplicateWebhooks int
-	WebhookAmountDiff int64 // non-zero injects a conflicting webhook amount anomaly
+	Mode               FaultMode
+	RemainingFailures  int // 0 means persist indefinitely; >0 decrements per call and clears at 0
+	WebhookDelay       time.Duration
+	SuppressWebhook    bool
+	DuplicateWebhooks  int
+	WebhookAmountDiff  int64 // non-zero injects a conflicting webhook amount anomaly
+	AsyncRefundPending bool  // if true on Refund, provider returns PENDING synchronously and settles via webhook/lookup
 }
 
 type ProviderRecord struct {
@@ -231,6 +232,11 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 		}
 	}
 
+	recStatus := status
+	if kind == OpRefund && rule != nil && rule.AsyncRefundPending {
+		recStatus = "PENDING"
+	}
+
 	ref := fmt.Sprintf("prov_%s_%04d", prefixFor(kind), s.seq.Add(1))
 	rec := &ProviderRecord{
 		ProviderRef:    ref,
@@ -239,7 +245,7 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 		IdempotencyKey: idempotencyKey,
 		AmountMinor:    money.AmountMinor,
 		Currency:       money.Currency,
-		Status:         status,
+		Status:         recStatus,
 		CreatedAt:      now,
 	}
 	s.recordsByRef[ref] = rec
@@ -247,6 +253,16 @@ func (s *Simulator) execute(_ context.Context, kind OperationKind, parentRef, id
 	s.transferCount[kind]++
 	if err := s.persistLocked(); err != nil {
 		return ProviderRecord{}, fmt.Errorf("persist provider state: %w", err)
+	}
+
+	// For async refunds, provider commits the transfer externally (visible on Lookup as REFUNDED),
+	// while returning Status="PENDING" synchronously and sending refund.confirmed after WebhookDelay.
+	if kind == OpRefund && rule != nil && rule.AsyncRefundPending {
+		rec.Status = "REFUNDED"
+		s.enqueueWebhooksLocked(rec, webhookType, rule, now)
+		syncCopy := *rec
+		syncCopy.Status = "PENDING"
+		return syncCopy, nil
 	}
 
 	s.enqueueWebhooksLocked(rec, webhookType, rule, now)

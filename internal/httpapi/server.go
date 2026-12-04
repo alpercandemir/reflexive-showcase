@@ -60,6 +60,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /v1/orders/{id}", s.handleGetOrder)
 	s.mux.HandleFunc("GET /v1/orders/{id}/status", s.handleGetOrderStatus)
 	s.mux.HandleFunc("POST /v1/orders/{id}/dispatch", s.handleDispatchOrder)
+	s.mux.HandleFunc("POST /v1/orders/{id}/cancel", s.handleCancelOrder)
+	s.mux.HandleFunc("GET /v1/orders/{id}/refunds", s.handleListOrderRefunds)
 	s.mux.HandleFunc("POST /v1/orders/{id}/payments/authorize", s.handleAuthorizePayment)
 	s.mux.HandleFunc("POST /v1/payments/{id}/capture", s.handleCapturePayment)
 	s.mux.HandleFunc("GET /v1/payments/{id}", s.handleGetPayment)
@@ -263,6 +265,77 @@ func (s *Server) handleDispatchOrder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, o)
 }
 
+func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if !s.flags.IsEnabled("ORDER_CANCELLATION_ENABLED", string(tenantID)) {
+		writeDomainError(w, fmt.Errorf("%w: ORDER_CANCELLATION_ENABLED is disabled for tenant %s", domain.ErrFeatureDisabled, tenantID))
+		return
+	}
+	custID, err := domain.NewCustomerID(r.Header.Get("X-Customer-ID"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decodeOptionalJSON(r.Body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json payload")
+		return
+	}
+
+	res, err := s.orders.CancelOrder(r.Context(), orders.CancelOrderInput{
+		TenantID:   tenantID,
+		CustomerID: custID,
+		OrderID:    domain.OrderID(r.PathValue("id")),
+		Reason:     strings.TrimSpace(req.Reason),
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	refunds, _ := s.payments.ListRefundsByOrder(r.Context(), tenantID, res.Order.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"order":              res.Order,
+		"refund_instruction": res.RefundInstruction,
+		"refunds":            refunds,
+	})
+}
+
+func (s *Server) handleListOrderRefunds(w http.ResponseWriter, r *http.Request) {
+	tenantID, err := requireTenant(r)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	orderID := domain.OrderID(r.PathValue("id"))
+	if cust := strings.TrimSpace(r.Header.Get("X-Customer-ID")); cust != "" {
+		if _, err := s.orders.GetOrderForCustomer(r.Context(), tenantID, domain.CustomerID(cust), orderID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	} else {
+		if _, err := s.orders.GetOrder(r.Context(), tenantID, orderID); err != nil {
+			writeDomainError(w, err)
+			return
+		}
+	}
+	refunds, err := s.payments.ListRefundsByOrder(r.Context(), tenantID, orderID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"order_id": orderID,
+		"refunds":  refunds,
+		"count":    len(refunds),
+	})
+}
+
 func (s *Server) handleAuthorizePayment(w http.ResponseWriter, r *http.Request) {
 	tenantID, err := requireTenant(r)
 	if err != nil {
@@ -410,6 +483,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, domain.ErrProviderDeclined):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
+	case errors.Is(err, domain.ErrFeatureDisabled):
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}

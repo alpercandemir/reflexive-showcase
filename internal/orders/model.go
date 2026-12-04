@@ -13,19 +13,47 @@ const (
 	StatusCreated    Status = "CREATED"
 	StatusPaid       Status = "PAID"
 	StatusDispatched Status = "DISPATCHED"
+	StatusCancelled  Status = "CANCELLED"
 )
 
 type Order struct {
-	ID           domain.OrderID    `json:"id"`
-	TenantID     domain.TenantID   `json:"tenant_id"`
-	CustomerID   domain.CustomerID `json:"customer_id"`
-	AmountMinor  int64             `json:"amount_minor"`
-	Currency     string            `json:"currency"`
-	Status       Status            `json:"status"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
-	PaidAt       *time.Time        `json:"paid_at,omitempty"`
-	DispatchedAt *time.Time        `json:"dispatched_at,omitempty"`
+	ID             domain.OrderID    `json:"id"`
+	TenantID       domain.TenantID   `json:"tenant_id"`
+	CustomerID     domain.CustomerID `json:"customer_id"`
+	AmountMinor    int64             `json:"amount_minor"`
+	Currency       string            `json:"currency"`
+	Status         Status            `json:"status"`
+	CreatedAt      time.Time         `json:"created_at"`
+	UpdatedAt      time.Time         `json:"updated_at"`
+	PaidAt         *time.Time        `json:"paid_at,omitempty"`
+	DispatchedAt   *time.Time        `json:"dispatched_at,omitempty"`
+	CancelledAt    *time.Time        `json:"cancelled_at,omitempty"`
+	CancellationID string            `json:"cancellation_id,omitempty"`
+}
+
+type RefundInstruction struct {
+	CancellationID string            `json:"cancellation_id"`
+	RefundID       domain.RefundID   `json:"refund_id"`
+	TenantID       domain.TenantID   `json:"tenant_id"`
+	OrderID        domain.OrderID    `json:"order_id"`
+	CustomerID     domain.CustomerID `json:"customer_id"`
+	AmountMinor    int64             `json:"amount_minor"`
+	Currency       string            `json:"currency"`
+	Reason         string            `json:"reason"`
+	Status         string            `json:"status"`
+	CreatedAt      time.Time         `json:"created_at"`
+}
+
+type CancelOrderInput struct {
+	TenantID   domain.TenantID
+	CustomerID domain.CustomerID
+	OrderID    domain.OrderID
+	Reason     string
+}
+
+type CancelOrderResult struct {
+	Order             Order             `json:"order"`
+	RefundInstruction RefundInstruction `json:"refund_instruction"`
 }
 
 func (o Order) Money() domain.Money {
@@ -37,7 +65,7 @@ func (s Status) CanTransitionTo(next Status) bool {
 	case StatusCreated:
 		return next == StatusPaid
 	case StatusPaid:
-		return next == StatusDispatched
+		return next == StatusDispatched || next == StatusCancelled
 	default:
 		return false
 	}
@@ -58,7 +86,7 @@ type CreateOrderInput struct {
 
 func ParseStatus(s string) (Status, error) {
 	switch Status(s) {
-	case StatusCreated, StatusPaid, StatusDispatched:
+	case StatusCreated, StatusPaid, StatusDispatched, StatusCancelled:
 		return Status(s), nil
 	default:
 		return "", fmt.Errorf("%w: invalid order status %q", domain.ErrValidation, s)

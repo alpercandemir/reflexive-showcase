@@ -4,30 +4,29 @@ Use English for all code, identifiers, SQL, docs, tests, and commits.
 
 ## Start here
 
-- Setup and commands: `README.md` and `Makefile`
+- Setup and commands: `README.md`, `Makefile`
 - System map and module boundaries: `docs/architecture.md`
-- Domain states, money rules, and invariants: `docs/domain.md` and `contracts/invariants.md`
+- Domain states, money rules, and invariants: `docs/domain.md`, `contracts/invariants.md`
 - Code conventions: `docs/conventions.md`
+- Operational recovery: `docs/runbooks/refund-reconciliation.md`
 
 ## Module-local context (read before editing a module)
 
-- Orders (`internal/orders/`): read `internal/orders/README.md`
-- Payments (`internal/payments/`): read `internal/payments/README.md`
-- Payment provider simulator (`internal/provider/`): read `internal/provider/README.md`
-- API & cross-module schemas: read `contracts/` before editing producers or consumers
+- Orders (`internal/orders/`): `internal/orders/README.md`
+- Payments (`internal/payments/`): `internal/payments/README.md`
+- Payment provider simulator (`internal/provider/`): `internal/provider/README.md`
+- API & cross-module schemas: `contracts/` before editing producers or consumers
 
 ## Standard commands
 
-- `make up` — Start disposable local PostgreSQL 17 with isolated DB roles
-- `make verify` — Run build, vet, format check, architecture checks, unit, integration, and protected tests
-- `make test` — Run Go unit and integration suites (`-race`)
-- `make reset` — Wipe and recreate disposable local database state
-- `make down` — Stop disposable local containers
+- `make up` / `make reset` / `make down` — Manage disposable local PostgreSQL 17
+- `make verify` — Format, build, vet, architecture/DB role checks, unit, integration, and protected tests
+- `make verify-baseline` — Run untouched `main` baseline checks against HEAD
+- `make scenario` — Run deterministic 20-order cancellation pilot scenario
 
-## Hard boundaries (enforced mechanically)
+## Hard boundaries (enforced by `tests/architecture` & `tests/protected`)
 
-- Never use `float32`/`float64` for monetary values; use `domain.Money` (`int64` minor units + currency).
-- Never cross DB schemas (`orders_role` cannot write `payments.*`; `payments_role` cannot write `orders.orders`).
-- Never import `internal/payments` or `internal/provider` from `internal/orders`, or `pgx` from `internal/httpapi`.
-- Do not add external Go dependencies outside the allowlist in `tests/architecture/boundaries_test.go` without owner review.
-- Do not weaken assertions, skip tests, or edit `tests/protected/`, `contracts/`, `.github/`, or `scripts/verify*` to make a failing check pass.
+- Use `domain.Money` (`int64` minor units + currency); never `float32`/`float64`.
+- Respect DB role isolation (`orders_role` vs `payments_role`) and `internal/` import boundaries.
+- Do not add external Go dependencies outside `tests/architecture/boundaries_test.go` allowlist without owner review.
+- Never weaken assertions, skip tests, or edit `tests/protected/`, `contracts/`, `.github/`, `db/migrations/`, or `scripts/verify*` to force a passing check.

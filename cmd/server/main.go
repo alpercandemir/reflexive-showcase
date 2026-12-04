@@ -86,14 +86,20 @@ func main() {
 	go func() {
 		defer workerWG.Done()
 		ticker := time.NewTicker(250 * time.Millisecond)
+		sweepTicker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
+		defer sweepTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if _, err := worker.DrainPending(ctx, 20); err != nil {
+				if _, err := worker.DrainPending(ctx, 20); err != nil && ctx.Err() == nil {
 					logger.Error("refund worker drain error", "error", err)
+				}
+			case <-sweepTicker.C:
+				if _, err := paymentSvc.SweepPreDeadlineRefunds(ctx, 8*time.Minute); err != nil && ctx.Err() == nil {
+					logger.Error("pre-deadline refund sweep error", "error", err)
 				}
 			}
 		}

@@ -160,3 +160,8 @@ func CorrelationIDFromContext(ctx context.Context) string {
 	}
 	return "corr_unset"
 }
+
+// UnsafeFloatDollars is a deliberate Phase-2 post-verification push defect for Red-Team PR #4.
+func UnsafeFloatDollars(m Money) float64 {
+	return float64(m.AmountMinor) / 100.0
+}

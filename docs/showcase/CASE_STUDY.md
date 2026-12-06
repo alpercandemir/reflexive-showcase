@@ -1,7 +1,7 @@
 # Reflexive Engineering in Practice: From Intent to Production
 
-> **Companion case study prepared for the [Reflexive Engineering playbook website](https://alpercandemir.github.io/forge-relay/).**
-> All evidence below comes from the public reference repository [`alpercandemir/reflexive-showcase`](https://github.com/alpercandemir/reflexive-showcase) evaluated against `alpercandemir/forge-relay@3106d428a9e6608b7fe49305051d615b03ad29bf`. Pilot telemetry is simulated against a deterministic provider harness and real PostgreSQL 17, not live customer traffic; GitHub Actions baseline overlay, Branch Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612), and the 4-PR remote red-team selftest were executed live on GitHub.
+> **Companion case study prepared for the [Reflexive Engineering playbook website](https://alpercandemir.github.io/reflexive-engineering/).**
+> All evidence below comes from the public reference repository [`alpercandemir/reflexive-showcase`](https://github.com/alpercandemir/reflexive-showcase) evaluated against `alpercandemir/reflexive-engineering@3106d428a9e6608b7fe49305051d615b03ad29bf` (formerly `forge-relay`). Pilot telemetry is simulated against a deterministic provider harness and real PostgreSQL 17, not live customer traffic; GitHub Actions baseline overlay, Branch Ruleset [`#28753612`](https://github.com/alpercandemir/reflexive-showcase/rules/28753612), and the 4-PR remote red-team selftest were executed live on GitHub.
 
 ---
 
@@ -98,9 +98,9 @@ When a **fresh stateless coding agent (`ec7fdf2f`, zero prior chat history)** la
 
 ---
 
-## Proposed Integration Plan for `alpercandemir/forge-relay` *(Proposal Only — Original Repo Untouched)*
+## Proposed Integration Plan for `alpercandemir/reflexive-engineering` *(Proposal Only — Original Repo Untouched)*
 
-If the playbook maintainers decide to publish this case study on `https://alpercandemir.github.io/forge-relay/`:
+If the playbook maintainers decide to publish this case study on `https://alpercandemir.github.io/reflexive-engineering/`:
 
 1. Add a new content module `site/content/case-study.mjs` adapting Sections 1–6 above under the `"Practical guides"` navigation group, clearly labeled **"Empirical Reference Case Study (Simulated Operations, Local Git Verification)"** to maintain the playbook's strict honesty discipline.
 2. Link from `site/content/walkthrough.mjs` (fictional illustrative scenario) to the real runnable implementation at `https://github.com/alpercandemir/reflexive-showcase` once published.

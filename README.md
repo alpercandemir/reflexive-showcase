@@ -22,12 +22,18 @@ Prerequisites: Go 1.24+, Docker with Compose, `make`, Python 3 (for `make redtea
 make bootstrap        # Download Go deps (only pgx/v5) and start disposable PostgreSQL 17
 make verify           # Run gofmt, build, vet, architecture/DB role checks, unit, integration, and protected tests
 make verify-baseline  # Overlay untouched main protected baseline onto HEAD and execute go test directly
+make verify-skills    # Validate portable Agent Skills (.agents/skills/, .claude/skills/) and .reflexive/changes/ specs
+make test-skills      # Run deterministic Node.js skill & adapter consistency tests
 make scenario         # Run deterministic 20-order cancellation pilot (Pilot 2: 20/20 within 10m SLA)
 make redteam          # Run reproducible 6-attack verification-gate selftest in disposable worktrees
 make demo             # Run baseline lifecycle and ambiguous-payment reconciliation test
 make reset            # Wipe and recreate disposable local PostgreSQL state
 make down             # Stop and remove disposable containers
 ```
+
+## Portable Agent Skills (Claude Code, Codex, Antigravity)
+
+This repository includes the canonical Reflexive Engineering skills under [`.agents/skills/`](.agents/skills/reflexive-init/SKILL.md) (`reflexive-init` and `reflexive-execute`), synced Claude Code adapters under `.claude/skills/`, a minimal [`CLAUDE.md`](CLAUDE.md) router (`@AGENTS.md`), and [`templates/change-spec-template.md`](templates/change-spec-template.md). Invoke via `/reflexive-init` & `/reflexive-execute` (Claude Code, Antigravity) or `$reflexive-init` & `$reflexive-execute` (OpenAI Codex). For full per-harness installation and usage documentation, see the [Agent Skills section of the playbook](https://alpercandemir.github.io/forge-relay/skills/).
 
 ## Architecture & Module Boundaries
 

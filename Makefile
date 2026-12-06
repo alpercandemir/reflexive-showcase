@@ -4,7 +4,7 @@ DATABASE_PORT ?= 5439
 export DATABASE_HOST
 export DATABASE_PORT
 
-.PHONY: bootstrap up down reset dev build lint test verify verify-baseline redteam reconcile scenario demo
+.PHONY: bootstrap up down reset dev build lint test verify verify-baseline verify-skills sync-skills test-skills redteam reconcile scenario demo
 
 bootstrap:
 	@go mod download
@@ -37,6 +37,15 @@ verify:
 
 verify-baseline:
 	@./scripts/verify_baseline.sh
+
+verify-skills:
+	@node scripts/validate-skills.mjs
+
+sync-skills:
+	@node scripts/sync-skill-adapters.mjs
+
+test-skills:
+	@node --test tests/skills.test.mjs
 
 redteam:
 	@./scripts/redteam_selftest.sh

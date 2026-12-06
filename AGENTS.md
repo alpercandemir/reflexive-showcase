@@ -9,6 +9,7 @@ Use English for all code, identifiers, SQL, docs, tests, and commits.
 - Domain states, money rules, and invariants: `docs/domain.md`, `contracts/invariants.md`
 - Code conventions: `docs/conventions.md`
 - Operational recovery: `docs/runbooks/refund-reconciliation.md`
+- Portable Agent Skills (Claude Code, Codex, Antigravity): `.agents/skills/` (`reflexive-init`, `reflexive-execute`), `templates/change-spec-template.md`, `.reflexive/changes/`
 
 ## Module-local context (read before editing a module)
 
@@ -22,6 +23,7 @@ Use English for all code, identifiers, SQL, docs, tests, and commits.
 - `make up` / `make reset` / `make down` — Manage disposable local PostgreSQL 17
 - `make verify` — Format, build, vet, architecture/DB role checks, unit, integration, and protected tests
 - `make verify-baseline` — Run untouched `main` baseline checks against HEAD
+- `make verify-skills` / `make test-skills` — Validate portable agent skills, adapters, and `.reflexive/changes/` specs
 - `make scenario` — Run deterministic 20-order cancellation pilot scenario
 
 ## Hard boundaries (enforced by `tests/architecture` & `tests/protected`)

@@ -20,6 +20,11 @@
 # Agent instruction surface (Meta-change — never auto-merge)
 # Protect AGENTS.md AND every engineering doc routed from AGENTS.md; for an agent, routed docs are policy.
 /AGENTS.md @alpercandemir
+/CLAUDE.md @alpercandemir
+/.agents/skills/ @alpercandemir
+/.claude/skills/ @alpercandemir
+/scripts/sync-skill-adapters.mjs @alpercandemir
+/scripts/validate-skills.mjs @alpercandemir
 /docs/architecture.md @alpercandemir
 /docs/domain.md @alpercandemir
 /docs/conventions.md @alpercandemir

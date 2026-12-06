@@ -1,0 +1,5 @@
+interface:
+  display_name: "Reflexive Init"
+  short_description: "Discover repo context, resolve gaps, and produce a risk-aware change specification."
+policy:
+  allow_implicit_invocation: false

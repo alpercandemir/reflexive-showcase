@@ -1,0 +1,5 @@
+interface:
+  display_name: "Reflexive Execute"
+  short_description: "Implement a validated change specification within bounded scope, retry limits, and verification trust boundaries."
+policy:
+  allow_implicit_invocation: false

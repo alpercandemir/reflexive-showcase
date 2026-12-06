@@ -27,8 +27,8 @@ The project must demonstrate engineering substance rather than merely presenting
 
 Study the following resources before making implementation decisions:
 
-- Reflexive Engineering playbook: https://alpercandemir.github.io/forge-relay/
-- Playbook source repository: https://github.com/alpercandemir/forge-relay
+- Reflexive Engineering playbook: https://alpercandemir.github.io/reflexive-engineering/
+- Playbook source repository: https://github.com/alpercandemir/reflexive-engineering
 
 Read the entire playbook, including:
 

@@ -1,6 +1,6 @@
 # Reflexive Showcase — Order & Payment Lifecycle Service
 
-A living reference implementation and critical empirical evaluation of the [Reflexive Engineering playbook](https://alpercandemir.github.io/forge-relay/) (evaluated against `alpercandemir/forge-relay@3106d428a9e6608b7fe49305051d615b03ad29bf`).
+A living reference implementation and critical empirical evaluation of the [Reflexive Engineering playbook](https://alpercandemir.github.io/reflexive-engineering/) (evaluated against `alpercandemir/reflexive-engineering@3106d428a9e6608b7fe49305051d615b03ad29bf`, formerly `forge-relay`).
 
 ## What This Application Does
 
